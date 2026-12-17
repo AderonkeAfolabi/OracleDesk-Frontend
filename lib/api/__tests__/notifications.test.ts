@@ -9,8 +9,15 @@ function stubFetch(data: unknown, ok = true, status = 200) {
   return fetchMock;
 }
 
-beforeEach(() => vi.stubGlobal("window", { localStorage: { getItem: (k: string) => (k === "oracledesk_token" ? "tok" : null) } }));
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(async () => {
+  vi.resetModules();
+  vi.stubEnv("NEXT_PUBLIC_SESSION_MODE", "bearer");
+  vi.stubEnv("NODE_ENV", "development");
+  vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} } });
+  const client = await import("../client");
+  client.storeAuthSession({ token: "tok", userId: "u1", walletAddress: "GA" });
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("lib/api/notifications", () => {
   it("GETs the VAPID key and validates it", async () => {

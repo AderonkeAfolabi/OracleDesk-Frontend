@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { usePausable } from "@/lib/a11y/pausable";
 import { useSettings } from "@/lib/settings/useSettings";
 import { useMarketTrades } from "@/lib/hooks/useMarketTrades";
+import { useMarketRoom } from "@/lib/realtime/useMarketRoom";
 import { useWalletAddress } from "@/lib/contexts/WalletContext";
 import { explorerAccount, explorerTx } from "@/lib/stellar/config";
 import { formatUsdc, shortAddress } from "@/lib/stellar/units";
@@ -21,6 +22,7 @@ export function TradeTape({ onChainMarketId, limit = 20, compact = false }: { on
   return <MarketTape key={onChainMarketId} id={onChainMarketId} limit={limit} compact={compact} />;
 }
 function MarketTape({ id, limit, compact }: { id: string; limit: number; compact: boolean }) {
+  useMarketRoom(id);
   const [want, setWant] = useState(limit);
   const [scrollTop, setScrollTop] = useState(0);
   const query = useMarketTrades(id, { limit: want });
