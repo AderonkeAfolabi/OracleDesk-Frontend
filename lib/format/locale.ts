@@ -1,4 +1,4 @@
-import { DecimalParseError, parseDecimalAscii, USDC_DECIMALS } from "../stellar/units";
+import { DecimalParseError, getActiveCollateralUnit, parseDecimalAscii, type AmountUnit } from "../stellar/units";
 
 /**
  * Locale-aware, float-free formatting and parsing of fixed-point amounts
@@ -96,7 +96,7 @@ function transliterate(ascii: string, symbols: NumberSymbols): string {
  * is truncated as an ASCII digit string and then transliterated.
  */
 export function formatAmount(raw: bigint, locale: string, opts: AmountFormatOptions = {}): string {
-  const decimals = opts.decimals ?? USDC_DECIMALS;
+  const decimals = opts.decimals ?? getActiveCollateralUnit().decimals;
   const maxDecimals = Math.min(opts.maxDecimals ?? decimals, decimals);
   const minDecimals = Math.min(opts.minDecimals ?? 0, maxDecimals);
   const symbols = numberSymbols(locale);
@@ -121,8 +121,13 @@ export function formatAmount(raw: bigint, locale: string, opts: AmountFormatOpti
 }
 
 /** USDC amount in base units (7 decimals) formatted for `locale`; the unit label is the caller's. */
-export function formatUsdcLocale(raw: bigint, locale: string, opts: Omit<AmountFormatOptions, "decimals"> = {}): string {
-  return formatAmount(raw, locale, { ...opts, decimals: USDC_DECIMALS });
+export function formatUsdcLocale(
+  raw: bigint,
+  locale: string,
+  opts: Omit<AmountFormatOptions, "decimals"> = {},
+  unit: AmountUnit = getActiveCollateralUnit(),
+): string {
+  return formatAmount(raw, locale, { ...opts, decimals: unit.decimals });
 }
 
 /**
@@ -225,7 +230,7 @@ const normalise = (text: string) => text.normalize("NFKC");
  * itself is `parseDecimalAscii`, shared with `parseUsdc`.
  */
 export function parseLocaleAmount(input: string, locale: string, opts: ParseLocaleOptions = {}): ParseResult {
-  const decimals = opts.decimals ?? USDC_DECIMALS;
+  const decimals = opts.decimals ?? getActiveCollateralUnit().decimals;
   const symbols = numberSymbols(locale);
 
   let text = normalise(input).replace(BIDI_MARKS, "").trim();

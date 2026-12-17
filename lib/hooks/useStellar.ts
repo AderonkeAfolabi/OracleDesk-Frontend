@@ -9,6 +9,7 @@ import type { ViewedAddress } from "@/lib/stellar/identity";
 import { useContractIntegrity, type ContractKey } from "@/lib/stellar/contract-check";
 import { useViewedAddress } from "@/lib/hooks/useViewedAddress";
 import { assertCanWrite } from "@/lib/stellar/write-guard";
+import { CollateralMismatchError, loadCollateralUnit, type CollateralUnit } from "@/lib/stellar/collateral";
 import { Keypair, scValToNative, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
 import { useWallet } from "@/lib/contexts/WalletContext";
@@ -26,7 +27,7 @@ import type { Market as OnChainMarket, Position } from "@/lib/stellar/generated/
 import { fetchAndVerifyTrace, type TraceCheck } from "@/lib/stellar/trace";
 import { planSell } from "@/lib/stellar/trade-plan";
 import { feeBreakdown, fetchBaseReserve, spendableXlm, type AccountReserve, type FeeBreakdown } from "@/lib/stellar/fees";
-import { maxIn, minOut } from "@/lib/stellar/units";
+import { maxIn, minOut, setActiveCollateralUnit } from "@/lib/stellar/units";
 import { CONTRACTS, NETWORK_LABEL, NETWORK_PASSPHRASE } from "@/lib/stellar/config";
 import { DEBUG_ENABLED } from "@/lib/diagnostics/flags";
 import { recordSimulation } from "@/lib/diagnostics/events";
@@ -441,6 +442,18 @@ export function useUsdcIssuerVerification() {
   });
 }
 
+export function useCollateralUnit() {
+  return useQuery<CollateralUnit>({
+    queryKey: ["stellar", "collateral", NETWORK_PASSPHRASE, CONTRACTS.marketCore],
+    queryFn: async () => {
+      const unit = await loadCollateralUnit();
+      setActiveCollateralUnit({ decimals: unit.decimals, symbol: unit.symbol });
+      return unit;
+    },
+    staleTime: Infinity,
+  });
+}
+
 export function useEnableUsdc() {
   const signer = useWriteGuard("usdc");
   const queryClient = useQueryClient();
@@ -708,6 +721,14 @@ export function useWriteGuard(target?: ContractKey | "usdc"): (explicitTarget?: 
   const queryClient = useQueryClient();
   const updatePending = useUpdatePending();
   const integrity = useIntegrityMonitor();
+  const collateralQuery = useCollateralUnit();
+  const collateralStatus = collateralQuery.isPending
+    ? "loading"
+    : collateralQuery.isSuccess
+      ? "ok"
+      : collateralQuery.error instanceof CollateralMismatchError
+        ? "mismatch"
+        : "error";
 
   // The guard's identity is stable, so the write hooks don't get a new
   // mutation function on every wallet change.
@@ -726,10 +747,11 @@ export function useWriteGuard(target?: ContractKey | "usdc"): (explicitTarget?: 
       accountFunded: account ? account.funded : undefined,
       updatePending,
       integrity,
+      collateral: { status: collateralStatus },
       target,
     });
     return signer!;
-  }, [signer, isWrongNetwork, rpcNetwork, walletNetwork, isWatching, viewed, queryClient, updatePending, integrity]);
+  }, [signer, isWrongNetwork, rpcNetwork, walletNetwork, isWatching, viewed, queryClient, updatePending, integrity, collateralStatus]);
 }
 
 export function useInvalidateAfterTrade() {

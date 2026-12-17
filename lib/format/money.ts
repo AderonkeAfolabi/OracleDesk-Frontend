@@ -1,4 +1,4 @@
-import { BPS, formatUsdc, parseUsdc, probabilityToBps, USDC_DECIMALS, USDC_UNIT } from "../stellar/units";
+import { amountUnitScale, BPS, formatAmount, getActiveCollateralUnit, parseAmount, probabilityToBps, type AmountUnit } from "../stellar/units";
 
 /**
  * Presentation-layer money and probability formatting policy:
@@ -41,23 +41,27 @@ export interface FormatUsdcDisplayOptions {
   decimals?: number;
   suffix?: boolean;
   compact?: boolean;
+  unit?: AmountUnit;
 }
 
 export function formatUsdcDisplay(
   raw: bigint,
   opts: FormatUsdcDisplayOptions = {},
 ): string {
-  const { decimals = 2, suffix = true, compact = false } = opts;
-  const unitSuffix = suffix ? " USDC" : "";
+  const unit = opts.unit ?? getActiveCollateralUnit();
+  const decimals = Math.max(0, Math.min(opts.decimals ?? 2, unit.decimals));
+  const { suffix = true, compact = false } = opts;
+  const unitSuffix = suffix ? ` ${unit.symbol}` : "";
   const negative = raw < 0n;
   const abs = negative ? -raw : raw;
 
   if (compact) {
-    const million = 1_000_000n * USDC_UNIT;
-    const thousand = 1_000n * USDC_UNIT;
+    const scale = amountUnitScale(unit);
+    const million = 1_000_000n * scale;
+    const thousand = 1_000n * scale;
     if (abs >= million) {
       const scaled = abs / 1_000_000n;
-      const body = formatUsdc(scaled, {
+      const body = formatAmount(scaled, unit, {
         minDecimals: 0,
         maxDecimals: opts.decimals ?? 2,
         grouping: true,
@@ -66,7 +70,7 @@ export function formatUsdcDisplay(
     }
     if (abs >= thousand) {
       const scaled = abs / 1_000n;
-      const body = formatUsdc(scaled, {
+      const body = formatAmount(scaled, unit, {
         minDecimals: 0,
         maxDecimals: opts.decimals ?? 1,
         grouping: true,
@@ -75,15 +79,15 @@ export function formatUsdcDisplay(
     }
   }
 
-  if (decimals > 0 && decimals <= USDC_DECIMALS) {
-    const dustThreshold = 10n ** BigInt(USDC_DECIMALS - decimals);
+  if (decimals > 0 && decimals <= unit.decimals) {
+    const dustThreshold = 10n ** BigInt(unit.decimals - decimals);
     if (abs > 0n && abs < dustThreshold) {
       const minStep = `0.${"0".repeat(decimals - 1)}1`;
       return `${negative ? MINUS_SIGN : ""}< ${minStep}${unitSuffix}`;
     }
   }
 
-  const formatted = formatUsdc(abs, {
+  const formatted = formatAmount(abs, unit, {
     minDecimals: decimals,
     maxDecimals: decimals,
     grouping: true,
@@ -95,17 +99,20 @@ export function formatUsdcDisplay(
 export interface FormatSignedUsdcOptions {
   decimals?: number;
   suffix?: boolean;
+  unit?: AmountUnit;
 }
 
 export function formatSignedUsdc(
   raw: bigint,
   opts: FormatSignedUsdcOptions = {},
 ): string {
-  const { decimals = 2, suffix = true } = opts;
-  const unitSuffix = suffix ? " USDC" : "";
+  const unit = opts.unit ?? getActiveCollateralUnit();
+  const decimals = Math.max(0, Math.min(opts.decimals ?? 2, unit.decimals));
+  const { suffix = true } = opts;
+  const unitSuffix = suffix ? ` ${unit.symbol}` : "";
   const negative = raw < 0n;
   const abs = negative ? -raw : raw;
-  const formatted = formatUsdc(abs, {
+  const formatted = formatAmount(abs, unit, {
     minDecimals: decimals,
     maxDecimals: decimals,
     grouping: true,
@@ -171,11 +178,12 @@ export function formatProbability(p: number): string {
  */
 export function floatUsdcToRaw(
   value: number | null | undefined,
+  unit: AmountUnit = getActiveCollateralUnit(),
 ): bigint | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   const abs = Math.abs(value);
   if (abs >= 1e15) return null;
-  const parsed = parseUsdc(abs.toFixed(USDC_DECIMALS));
+  const parsed = parseAmount(abs.toFixed(unit.decimals), unit);
   if (parsed === 0n) return 0n;
   return value < 0 ? -parsed : parsed;
 }

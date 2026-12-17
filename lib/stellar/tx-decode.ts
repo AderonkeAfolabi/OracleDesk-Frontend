@@ -1,7 +1,7 @@
 import { Address, scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { AssembledTransaction, Spec } from "@stellar/stellar-sdk/contract";
 import { CONTRACTS, NETWORK_LABEL } from "./config";
-import { formatUsdc, shortAddress } from "./units";
+import { formatAmount, formatUsdc, getActiveCollateralUnit, shortAddress, type AmountUnit } from "./units";
 
 export interface ReviewField {
   label: string;
@@ -103,9 +103,9 @@ function rawForValue(
   throw new Error(`The ${type} argument could not be decoded.`);
 }
 
-function formatValue(name: string, type: string, raw: string): string {
+function formatValue(name: string, type: string, raw: string, unit: AmountUnit): string {
   if (type === "Address") return `${raw} (${shortAddress(raw)})`;
-  if (type === "i128") return `${formatUsdc(BigInt(raw), { minDecimals: 7, maxDecimals: 7 })} USDC`;
+  if (type === "i128") return `${formatAmount(BigInt(raw), unit, { minDecimals: unit.decimals, maxDecimals: unit.decimals })} ${unit.symbol}`;
   if (type === "u64" && name === "market_id") return `#${raw}`;
   if (type === "u32" && name === "limit_price_bps") {
     const bps = Number(raw);
@@ -160,6 +160,7 @@ export function describeAssembled(
   tx: AssembledTransaction<unknown>,
   spec: Spec | "sac" | "none",
   derived: DerivedFields = {},
+  unit: AmountUnit = getActiveCollateralUnit(),
 ): ReviewModel {
   const built = tx.built;
   if (!built) throw new Error("The transaction must be simulated before it can be reviewed.");
@@ -292,7 +293,7 @@ export function describeAssembled(
       return {
         label: ARG_LABELS[name] ?? name,
         type,
-        display: formatValue(name, type, raw),
+        display: formatValue(name, type, raw, unit),
         raw,
         ...(derived[name] ? { derivedFrom: derived[name].from } : {}),
       };
@@ -308,7 +309,7 @@ export function describeAssembled(
       return {
         label: ARG_LABELS[name] ?? name,
         type,
-        display: formatValue(name, type, raw),
+        display: formatValue(name, type, raw, unit),
         raw,
         ...(derived[name] ? { derivedFrom: derived[name].from } : {}),
       };

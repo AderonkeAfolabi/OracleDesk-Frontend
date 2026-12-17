@@ -11,7 +11,9 @@ const ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const OTHER_ISSUER = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
 
 function makeResponse(body: string, init: ResponseInit = {}): Response {
-  return new Response(body, { status: 200, ...init });
+  const response = new Response(body, { status: 200, ...init });
+  Object.defineProperty(response, "url", { value: "https://centre.io/.well-known/stellar.toml", configurable: true });
+  return response;
 }
 
 describe("validateHomeDomain", () => {
@@ -61,10 +63,20 @@ describe("verifyAssetIssuer", () => {
       expect(res.homeDomain).toBe("centre.io");
       expect(res.orgName).toBe("Trusted Issuer Inc");
     }
-    expect(fetchMock).toHaveBeenCalledWith(
+      expect(fetchMock).toHaveBeenCalledWith(
       "https://centre.io/.well-known/stellar.toml",
-      expect.objectContaining({ credentials: "omit", redirect: "manual" }),
+      expect.objectContaining({ credentials: "omit", redirect: "follow", referrerPolicy: "no-referrer" }),
     );
+  });
+
+  it("accepts a browser-followed redirect to a subdomain and reports its URL", async () => {
+    const response = makeResponse(`[[CURRENCIES]]\ncode = "USDC"\nissuer = "${ISSUER}"`);
+    Object.defineProperty(response, "url", { value: "https://www.centre.io/stellar.toml" });
+    const result = await verifyAssetIssuer("USDC", ISSUER, {
+      loadHomeDomain: async () => "centre.io",
+      fetchImpl: (async () => response) as unknown as typeof fetch,
+    });
+    expect(result).toMatchObject({ status: "verified", tomlUrl: "https://www.centre.io/stellar.toml" });
   });
 
   it("returns unverified when account has no home_domain", async () => {
@@ -104,24 +116,20 @@ describe("verifyAssetIssuer", () => {
     expect(oversized).toMatchObject({ status: "unverified", reason: "oversized" });
 
     clearIssuerVerificationCache();
+    const crossHostResponse = new Response("must not be read", { status: 200 });
+    Object.defineProperty(crossHostResponse, "url", { value: "https://evil.example/stellar.toml" });
     const crossHost = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
-      fetchImpl: (async () =>
-        new Response(null, {
-          status: 302,
-          headers: { location: "https://evil.example/stellar.toml" },
-        })) as unknown as typeof fetch,
+      fetchImpl: (async () => crossHostResponse) as unknown as typeof fetch,
     });
     expect(crossHost).toMatchObject({ status: "unverified", reason: "bad-redirect" });
 
     clearIssuerVerificationCache();
+    const httpResponse = new Response("must not be read", { status: 200 });
+    Object.defineProperty(httpResponse, "url", { value: "http://centre.io/stellar.toml" });
     const httpRedirect = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
-      fetchImpl: (async () =>
-        new Response(null, {
-          status: 301,
-          headers: { location: "http://centre.io/.well-known/stellar.toml" },
-        })) as unknown as typeof fetch,
+      fetchImpl: (async () => httpResponse) as unknown as typeof fetch,
     });
     expect(httpRedirect).toMatchObject({ status: "unverified", reason: "bad-redirect" });
 
