@@ -18,6 +18,7 @@ import {
   type RealtimeEvent,
 } from "./types";
 import { marketPriceStore, type ProvisionalPrice } from "./market-price-store";
+import { marketRoomRegistry } from "./market-rooms";
 import { routePrivateRealtimeEvent, type ScopeTicket } from "./private-events";
 import { parseReasoningPublished, parseTradeExecuted } from "@/lib/validation/events";
 import { REALTIME_CHANNEL, REALTIME_LEADER_LOCK, runWhileLeader, type RelayMessage } from "./leader";
@@ -139,6 +140,13 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
 
       const onConnect = () => {
         if (activeSocket === socket && !disposed) setStatus("connected");
+        if (activeSocket !== socket || disposed) return;
+        const joined = (socket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets ?? new Set<string>();
+        (socket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets = joined;
+        for (const id of marketRoomRegistry.snapshot()) {
+          socket.emit("subscribe_market", { onChainMarketId: id });
+          joined.add(id);
+        }
       };
       const onDisconnect = () => {
         if (activeSocket === socket && !disposed) setStatus("reconnecting");
@@ -243,8 +251,29 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
 
     connectSocket(true);
 
+    const syncRooms = (next: ReadonlySet<string>) => {
+      const socket = activeSocket;
+      if (!socket || disposed) return;
+      const joined = (activeSocket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets ?? new Set<string>();
+      (activeSocket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets = joined;
+      for (const id of joined) {
+        if (!next.has(id)) {
+          socket.emit("unsubscribe_market", { onChainMarketId: id });
+          joined.delete(id);
+        }
+      }
+      for (const id of next) {
+        if (!joined.has(id)) {
+          socket.emit("subscribe_market", { onChainMarketId: id });
+          joined.add(id);
+        }
+      }
+    };
+    const offRooms = marketRoomRegistry.subscribe(syncRooms);
+
     return () => {
       disposed = true;
+      offRooms();
       connectionAuthenticated = false;
       activeSocket?.disconnect();
       activeSocket = null;

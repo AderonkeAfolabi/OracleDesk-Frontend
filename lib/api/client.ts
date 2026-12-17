@@ -236,8 +236,8 @@ export interface ApiResponse<T> {
 /**
  * How the backend session is carried. `cookie` is the default: the backend
  * sets an HttpOnly cookie and this client sends `credentials: "include"` plus
- * a CSRF header. `bearer` keeps the legacy localStorage token and is kept for
- * cross-site deployments where third-party cookies are unavailable.
+ * a CSRF header. `bearer` keeps the legacy token for cross-site deployments
+ * where third-party cookies are unavailable, but only in memory (never in web storage).
  */
 export type SessionMode = "cookie" | "bearer";
 const configuredSessionMode = process.env.NEXT_PUBLIC_SESSION_MODE;
@@ -257,6 +257,10 @@ const CSRF_COOKIE = "od_csrf";
 let csrfToken: string | null = null;
 /** Wallet the backend confirmed the cookie belongs to. Never written from UI state alone. */
 let confirmedSessionWallet: string | null = null;
+/** Bearer-mode session kept in memory only so JWTs never land in localStorage. */
+let bearerToken: string | null = null;
+let bearerUserId: string | null = null;
+let bearerWallet: string | null = null;
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token;
@@ -344,11 +348,11 @@ function buildUrl(path: string, params?: QueryParams) {
 
 export function getStoredToken() {
   if (SESSION_MODE === "cookie") return null;
-  return getBrowserStorage()?.getItem(TOKEN_KEY) ?? null;
+  return bearerToken;
 }
 
 export function getStoredSessionId() {
-  if (SESSION_MODE === "bearer" && !getStoredToken()) return null;
+  if (SESSION_MODE === "bearer" && !bearerToken) return null;
   if (SESSION_MODE === "cookie" && !confirmedSessionWallet) return null;
   const storage = getBrowserStorage();
   // Upgrade sessions saved before scope ids existed without putting JWTs in keys.
@@ -372,12 +376,16 @@ export function storeAuthSession(session: {
   if (!storage?.getItem(SESSION_KEY)) {
     try { storage?.setItem(SESSION_KEY, crypto.randomUUID()); } catch { /* private mode */ }
   }
+  // Never persist bearer JWTs in web storage.
+  storage?.removeItem(TOKEN_KEY);
+  storage?.removeItem(USER_ID_KEY);
   if (SESSION_MODE === "cookie") {
     confirmedSessionWallet = session.walletAddress;
     if (session.csrfToken) setCsrfToken(session.csrfToken);
   } else {
-    storage?.setItem(TOKEN_KEY, session.token ?? "");
-    storage?.setItem(USER_ID_KEY, session.userId);
+    bearerToken = session.token ?? null;
+    bearerUserId = session.userId;
+    bearerWallet = session.walletAddress;
   }
   sessionListeners.forEach((listener) => listener());
 }
@@ -399,10 +407,12 @@ export function replaceToken(
 ): boolean {
   if (SESSION_MODE === "cookie") return false;
   const storage = getBrowserStorage();
-  if (!storage?.getItem(TOKEN_KEY)) return false;
-  if (storage.getItem(WALLET_KEY) !== next.walletAddress) return false;
-  if (storage.getItem(SESSION_KEY) !== expectedSessionId) return false;
-  storage.setItem(TOKEN_KEY, next.token);
+  if (!bearerToken) return false;
+  if (bearerWallet !== next.walletAddress) return false;
+  if ((storage?.getItem(SESSION_KEY) ?? null) !== expectedSessionId) return false;
+  bearerToken = next.token;
+  bearerUserId = next.userId;
+  bearerWallet = next.walletAddress;
   tokenRotatedListeners.forEach((listener) => listener());
   return true;
 }
@@ -410,13 +420,12 @@ export function replaceToken(
 /** Wallet address the backend session belongs to, if any. */
 export function getStoredSessionWallet() {
   if (SESSION_MODE === "cookie") return confirmedSessionWallet;
-  const storage = getBrowserStorage();
-  return storage?.getItem(TOKEN_KEY) ? storage.getItem(WALLET_KEY) : null;
+  return bearerToken ? bearerWallet : null;
 }
 
 export function getStoredIdentityKey() {
   const storage = getBrowserStorage();
-  return storage?.getItem(TOKEN_KEY) ? storage.getItem(IDENTITY_KEY) ?? storage.getItem(WALLET_KEY) : null;
+  return bearerToken ? bearerWallet ?? storage?.getItem(WALLET_KEY) : null;
 }
 
 export function clearAuthSession() {
@@ -427,6 +436,9 @@ export function clearAuthSession() {
   storage?.removeItem(SESSION_KEY);
   confirmedSessionWallet = null;
   csrfToken = null;
+  bearerToken = null;
+  bearerUserId = null;
+  bearerWallet = null;
   sessionListeners.forEach((listener) => listener());
 }
 
