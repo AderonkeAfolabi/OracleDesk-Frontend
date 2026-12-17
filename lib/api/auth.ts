@@ -299,6 +299,13 @@ async function challengeHash(transaction: string): Promise<string> {
   return sha256Hex(bytes);
 }
 
+async function withSignInLock<T>(wallet: string, fn: () => Promise<T>): Promise<T> {
+  const name = `oracledesk-signin:${wallet}`;
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks?.request) return fn();
+  return locks.request(name, async () => fn());
+}
+
 /**
  * SEP-10 style login: the backend issues a challenge transaction, the wallet
  * signs it (signTransaction works in every Stellar wallet), the backend
@@ -322,29 +329,37 @@ export async function signInWithWallet(
 ): Promise<AuthSession> {
   // Serialize logout → sign-in so a late logout response cannot clear the new cookie.
   await pendingLogout.catch(() => undefined);
-  return withOperation("sign-in", async (trace) => {
-    const challenge = await requestChallenge(address, { trace });
-
-    if (challenge.networkPassphrase !== NETWORK_PASSPHRASE) {
-      throw new NetworkMismatchError(NETWORK_PASSPHRASE, challenge.networkPassphrase);
+  return withSignInLock(address, async () => {
+    if (SESSION_MODE === "cookie") {
+      const existing = await getSession().catch(() => null);
+      if (existing?.walletAddress === address) return { userId: existing.userId, walletAddress: existing.walletAddress };
+    } else if (getStoredSessionWallet() === address && getStoredToken()) {
+      return { userId: "", walletAddress: address, token: getStoredToken() ?? undefined };
     }
-    // XDR does not itself encode a passphrase; parsing here ensures the envelope
-    // is valid, and the exact advertised passphrase check above binds the hash.
-    TransactionBuilder.fromXDR(challenge.transaction, NETWORK_PASSPHRASE);
+    return withOperation("sign-in", async (trace) => {
+      const challenge = await requestChallenge(address, { trace, signal: opts.signal, onPow: opts.onPow });
 
-    // Validate challenge before signing
-    const validationError = validateChallenge(challenge);
-    if (validationError) {
-      throw new Error(`Invalid SEP-10 challenge: ${validationError.message}`);
-    }
+      if (challenge.networkPassphrase !== NETWORK_PASSPHRASE) {
+        throw new NetworkMismatchError(NETWORK_PASSPHRASE, challenge.networkPassphrase);
+      }
+      // XDR does not itself encode a passphrase; parsing here ensures the envelope
+      // is valid, and the exact advertised passphrase check above binds the hash.
+      TransactionBuilder.fromXDR(challenge.transaction, NETWORK_PASSPHRASE);
 
-    if (!isCurrent()) throw new Error("Your account changed; sign in again.");
-    opts.onStep?.("sign");
-    const signed = await signTransaction(challenge.transaction, challenge.networkPassphrase);
-    if (!isCurrent()) throw new Error("Your account changed; sign in again.");
-    opts.onStep?.("verify");
-    return verifyChallenge(address, signed, isCurrent, trace, {
-      "X-Challenge-Hash": await challengeHash(challenge.transaction),
+      // Validate challenge before signing
+      const validationError = validateChallenge(challenge);
+      if (validationError) {
+        throw new Error(`Invalid SEP-10 challenge: ${validationError.message}`);
+      }
+
+      if (!isCurrent() || opts.signal?.aborted) throw new Error("Your account changed; sign in again.");
+      opts.onStep?.("sign");
+      const signed = await signTransaction(challenge.transaction, challenge.networkPassphrase);
+      if (!isCurrent() || opts.signal?.aborted) throw new Error("Your account changed; sign in again.");
+      opts.onStep?.("verify");
+      return verifyChallenge(address, signed, isCurrent, trace, {
+        "X-Challenge-Hash": await challengeHash(challenge.transaction),
+      });
     });
   });
 }

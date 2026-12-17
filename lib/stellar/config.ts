@@ -64,6 +64,8 @@ const raw: RawConfig = {
   paymentsRecipient: env(process.env.NEXT_PUBLIC_PAYMENTS_RECIPIENT, rawContracts.treasury, "PAYMENTS_RECIPIENT"),
   adminAddresses: process.env.NEXT_PUBLIC_ADMIN_ADDRESSES,
   ipfsGateway: process.env.NEXT_PUBLIC_IPFS_GATEWAY_URL,
+  trustlessGateways: process.env.NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS,
+  tomlDomains: process.env.NEXT_PUBLIC_STELLAR_TOML_DOMAINS,
   x402Url: process.env.NEXT_PUBLIC_X402_URL,
   dailyPassPriceUsdc: process.env.NEXT_PUBLIC_DAILY_PASS_PRICE_USDC,
   nodeEnv,
@@ -287,8 +289,8 @@ export const DIAGNOSTICS_TOLERANCE_BPS = (() => {
 export const IPFS_GATEWAYS: readonly string[] = config.ipfsGateways;
 export const IPFS_GATEWAY = IPFS_GATEWAYS[0]; // unchanged export for existing callers
 
-const rawTrustless = process.env.NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS;
-export const IPFS_TRUSTLESS_GATEWAYS: readonly string[] = rawTrustless ? parseGateways(rawTrustless) : [];
+export const IPFS_TRUSTLESS_GATEWAYS: readonly string[] = config.trustlessGateways;
+export const STELLAR_TOML_DOMAINS: readonly string[] = config.tomlDomains;
 
 const ipfsMaxBytesEnv = Number(process.env.NEXT_PUBLIC_IPFS_MAX_TRACE_BYTES);
 /** Largest trace body read from a gateway. Larger responses are abandoned while streaming. */

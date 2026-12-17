@@ -56,6 +56,7 @@ describe("verifyAssetIssuer", () => {
     const fetchMock = vi.fn(async () => makeResponse(toml));
     const res = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
     expect(res.status).toBe("verified");
@@ -89,6 +90,7 @@ describe("verifyAssetIssuer", () => {
   it("returns unverifiable on CORS/network failure or timeout", async () => {
     const netFail = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () => {
         throw new TypeError("Failed to fetch");
       }) as unknown as typeof fetch,
@@ -100,6 +102,7 @@ describe("verifyAssetIssuer", () => {
     abortErr.name = "AbortError";
     const timeoutRes = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () => {
         throw abortErr;
       }) as unknown as typeof fetch,
@@ -110,6 +113,7 @@ describe("verifyAssetIssuer", () => {
   it("rejects oversized body, cross-host redirect, http redirect, and malformed TOML", async () => {
     const oversized = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       maxBytes: 32,
       fetchImpl: (async () => makeResponse("x".repeat(64))) as unknown as typeof fetch,
     });
@@ -136,6 +140,7 @@ describe("verifyAssetIssuer", () => {
     clearIssuerVerificationCache();
     const malformed = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () => makeResponse("invalid = [1, 2")) as unknown as typeof fetch,
     });
     expect(malformed).toMatchObject({ status: "unverified", reason: "malformed-toml" });
@@ -144,6 +149,7 @@ describe("verifyAssetIssuer", () => {
   it("rejects missing currency or same code with different issuer", async () => {
     const wrongIssuer = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () =>
         makeResponse(`[[CURRENCIES]]\ncode = "USDC"\nissuer = "${OTHER_ISSUER}"`)) as unknown as typeof fetch,
     });
@@ -152,6 +158,7 @@ describe("verifyAssetIssuer", () => {
     clearIssuerVerificationCache();
     const missingCurrency = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () => makeResponse(`VERSION = "2.0.0"`)) as unknown as typeof fetch,
     });
     expect(missingCurrency).toMatchObject({ status: "unverified", reason: "missing-currency" });
@@ -161,6 +168,7 @@ describe("verifyAssetIssuer", () => {
     const hostile = `\u202eEvil\u200bCorp ${"A".repeat(200)}`;
     const res = await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: (async () =>
         makeResponse(
           `[DOCUMENTATION]\nORG_NAME = "${hostile}"\n[[CURRENCIES]]\ncode = "USDC"\nissuer = "${ISSUER}"`,
@@ -180,12 +188,14 @@ describe("verifyAssetIssuer", () => {
 
     await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: fetchMock as unknown as typeof fetch,
       now: () => clock,
       verifiedTtlMs: 10_000,
     });
     await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: fetchMock as unknown as typeof fetch,
       now: () => clock + 5_000,
       verifiedTtlMs: 10_000,
@@ -196,11 +206,24 @@ describe("verifyAssetIssuer", () => {
     clock += 11_000;
     await verifyAssetIssuer("USDC", ISSUER, {
       loadHomeDomain: async () => "centre.io",
+      allowedTomlDomains: ["centre.io"],
       fetchImpl: fetchMock as unknown as typeof fetch,
       now: () => clock,
       verifiedTtlMs: 10_000,
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fetch an unlisted home domain under a production CSP", async () => {
+    const fetchMock = vi.fn(async () => makeResponse(""));
+    const res = await verifyAssetIssuer("USDC", ISSUER, {
+      loadHomeDomain: async () => "unlisted.example",
+      allowedTomlDomains: ["centre.io"],
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      bypassCache: true,
+    });
+    expect(res).toMatchObject({ status: "unverifiable", reason: "csp-blocked" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("distinguishes mainnet vs testnet passphrase", () => {

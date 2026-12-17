@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { buildCsp, originOf, socketOriginOf } from "../csp";
+import { connectOrigins } from "../connect-origins.mjs";
 
 const base = {
-  apiUrl: "https://api.example.com/api/v1",
-  rpcUrl: "https://soroban-testnet.stellar.org",
-  ipfsGateway: "https://ipfs.io/ipfs",
-  x402Url: "",
+  connectSources: connectOrigins({
+    apiUrl: "https://api.example.com/api/v1",
+    rpcUrls: ["https://soroban-testnet.stellar.org"],
+    ipfsGateways: ["https://ipfs.io/ipfs"],
+    trustlessGateways: [],
+    x402Url: "",
+    tomlDomains: [],
+    walletConnect: true,
+    dev: false,
+  }),
   dev: false,
 };
 
@@ -64,6 +71,20 @@ describe("buildCsp", () => {
     expect(policy).toContain("report-uri https://csp.example.com/report");
     expect(policy).toContain("report-to csp-endpoint");
     expect(buildCsp(base)).not.toContain("report-uri");
+  });
+
+  it("keeps a maximum gateway configuration below common header limits", () => {
+    const sources = connectOrigins({
+      apiUrl: "https://api.example.com/api/v1",
+      rpcUrls: Array.from({ length: 5 }, (_, i) => `https://rpc-${i}.example.com`),
+      ipfsGateways: Array.from({ length: 5 }, (_, i) => `https://ipfs-${i}.example.com/ipfs`),
+      trustlessGateways: Array.from({ length: 5 }, (_, i) => `https://trustless-${i}.example.com`),
+      x402Url: "https://x402.example.com",
+      tomlDomains: Array.from({ length: 5 }, (_, i) => `issuer-${i}.example.com`),
+      walletConnect: true,
+      dev: false,
+    });
+    expect(buildCsp({ connectSources: sources, dev: false }).length).toBeLessThan(8_192);
   });
 
   it("supports nonces and script hashes", () => {

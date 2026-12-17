@@ -1,7 +1,10 @@
 import { rpcServer } from "./clients";
-import { NETWORK_PASSPHRASE, TESTNET_PASSPHRASE } from "./config";
+import { NETWORK_PASSPHRASE, STELLAR_TOML_DOMAINS, TESTNET_PASSPHRASE } from "./config";
+import { validateHomeDomain } from "./home-domain";
 import { parseStrictToml, TomlParseError } from "./toml";
 import { DEFAULT_TOML_TIMEOUT_MS, fetchTomlText, MAX_TOML_BYTES } from "./toml-fetch";
+
+export { validateHomeDomain } from "./home-domain";
 
 /**
  * SEP-1 collateral asset issuer verification (issue #263).
@@ -51,11 +54,17 @@ export type IssuerVerificationResult =
     }
   | {
       status: "unverifiable";
-      reason: "network-or-cors" | "timeout" | "account-unavailable";
+      reason: "network-or-cors" | "timeout" | "account-unavailable" | "csp-blocked";
       detail: string;
       homeDomain?: string;
       checkedAt: number;
     };
+
+type IssuerVerificationResultWithoutCheckedAt = IssuerVerificationResult extends infer Result
+  ? Result extends IssuerVerificationResult
+    ? Omit<Result, "checkedAt">
+    : never
+  : never;
 
 export interface VerifyIssuerDeps {
   loadHomeDomain?: (issuer: string) => Promise<string | null>;
@@ -66,45 +75,7 @@ export interface VerifyIssuerDeps {
   verifiedTtlMs?: number;
   failureTtlMs?: number;
   bypassCache?: boolean;
-}
-
-const HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
-const INT_OR_HEX_IP_RE = /^(?:0x[0-9a-f]+|\d+)$/i;
-
-/**
- * Strictly validates a Stellar `home_domain` value:
- * - Plain hostname only (no scheme, userinfo, port, path, query, fragment)
- * - Rejects IPv4, IPv6, integer/hex IPs, localhost, `.local`, `.internal`, `.arpa`
- */
-export function validateHomeDomain(raw: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 253) return null;
-  if (/[\s/:?#@\\[\]]/.test(trimmed)) return null;
-  if (trimmed.startsWith(".") || trimmed.endsWith(".")) return null;
-
-  const lower = trimmed.toLowerCase();
-  if (
-    lower === "localhost" ||
-    lower.endsWith(".localhost") ||
-    lower.endsWith(".local") ||
-    lower.endsWith(".localdomain") ||
-    lower.endsWith(".internal") ||
-    lower.endsWith(".arpa")
-  ) {
-    return null;
-  }
-
-  if (IPV4_RE.test(lower) || INT_OR_HEX_IP_RE.test(lower)) return null;
-
-  const labels = lower.split(".");
-  if (labels.length < 2) return null;
-  if (!labels.every((label) => HOST_LABEL_RE.test(label))) return null;
-  // TLD must not be all-numeric (prevents numeric IPv4 lookalikes)
-  if (/^\d+$/.test(labels[labels.length - 1])) return null;
-
-  return lower;
+  allowedTomlDomains?: readonly string[];
 }
 
 export function isMainnetPassphrase(passphrase: string = NETWORK_PASSPHRASE): boolean {
