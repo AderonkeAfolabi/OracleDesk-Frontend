@@ -115,6 +115,15 @@ describe("assertCanWrite", () => {
     ).toThrowError(UserFacingError);
   });
 
+  it("blocks writes while collateral is loading or mismatched", () => {
+    expect(() => assertCanWrite({ ...baseContext, collateral: { status: "loading" } })).toThrow(
+      "Verifying contracts… try again in a moment.",
+    );
+    expect(() => assertCanWrite({ ...baseContext, collateral: { status: "mismatch" } })).toThrow(
+      "The market's collateral token does not match this app's configuration.",
+    );
+  });
+
   it("throws when target contract fails integrity", () => {
     expect(() =>
       assertCanWrite({

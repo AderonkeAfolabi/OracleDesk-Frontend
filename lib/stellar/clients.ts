@@ -265,6 +265,22 @@ export function createClients(cfg: ClientConfig) {
           parseResultXdr: (v) => String(scValToNative(v)),
         });
       },
+      decimals(contractId: string = contracts.usdc): Promise<AssembledTransaction<number>> {
+        return AssembledTransaction.build<number>({
+          ...clientOptions(contractId),
+          method: "decimals",
+          args: [],
+          parseResultXdr: (v) => Number(scValToNative(v)),
+        });
+      },
+      symbol(contractId: string = contracts.usdc): Promise<AssembledTransaction<string>> {
+        return AssembledTransaction.build<string>({
+          ...clientOptions(contractId),
+          method: "symbol",
+          args: [],
+          parseResultXdr: (v) => String(scValToNative(v)),
+        });
+      },
       balance(owner: string, contractId: string = contracts.usdc): Promise<AssembledTransaction<bigint>> {
         return AssembledTransaction.build<bigint>({
           ...clientOptions(contractId),
@@ -334,6 +350,22 @@ export const token = {
     return AssembledTransaction.build<string>({
       ...options(contractId),
       method: "name",
+      args: [],
+      parseResultXdr: (v) => String(scValToNative(v)),
+    });
+  },
+  decimals(contractId: string = CONTRACTS.usdc, rpcUrl?: string): Promise<AssembledTransaction<number>> {
+    return AssembledTransaction.build<number>({
+      ...options(contractId, undefined, undefined, rpcUrl),
+      method: "decimals",
+      args: [],
+      parseResultXdr: (v) => Number(scValToNative(v)),
+    });
+  },
+  symbol(contractId: string = CONTRACTS.usdc, rpcUrl?: string): Promise<AssembledTransaction<string>> {
+    return AssembledTransaction.build<string>({
+      ...options(contractId, undefined, undefined, rpcUrl),
+      method: "symbol",
       args: [],
       parseResultXdr: (v) => String(scValToNative(v)),
     });

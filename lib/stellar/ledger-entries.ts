@@ -1,7 +1,7 @@
-import { xdr } from "@stellar/stellar-sdk";
+import { nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { marketCore } from "./clients";
 import { CONTRACTS } from "./config";
-import { marketKey, positionKey } from "./ledger-keys";
+import { contractDataKey, marketKey, positionKey } from "./ledger-keys";
 import type { Settlement } from "./generated/fpmm";
 import type { Market, Position } from "./generated/market-core";
 
@@ -22,6 +22,17 @@ export function marketLedgerKey(marketId: bigint): xdr.LedgerKey {
 
 export function positionLedgerKey(marketId: bigint, holder: string): xdr.LedgerKey {
   return positionKey(marketCore().spec, marketId, holder, CONTRACTS.marketCore);
+}
+
+/** Persistent settlement accounting key added after the pinned binding spec. */
+export function settleLedgerKey(marketId: bigint): xdr.LedgerKey {
+  return contractDataKey(
+    CONTRACTS.marketCore,
+    xdr.ScVal.scvVec([
+      xdr.ScVal.scvSymbol("Settle"),
+      nativeToScVal(marketId, { type: "u64" }),
+    ]),
+  );
 }
 
 export function chunks<T>(values: T[], size: number): T[][] {

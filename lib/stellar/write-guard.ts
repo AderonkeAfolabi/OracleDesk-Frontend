@@ -20,6 +20,7 @@ export interface WriteGuardContext {
   monitorStatus?: MonitorStatus;
   target?: ContractKey | "usdc";
   requires?: readonly Capability[];
+  collateral?: { status: "ok" | "mismatch" | "loading" | "error" };
 }
 
 /**
@@ -63,6 +64,28 @@ export function assertCanWrite(ctx: WriteGuardContext): SignerAddress {
     throw new UserFacingError({
       kind: "contract",
       message: "Verifying contracts… try again in a moment.",
+    });
+  }
+
+  if (ctx.collateral?.status === "loading") {
+    throw new UserFacingError({
+      kind: "contract",
+      message: "Verifying contracts… try again in a moment.",
+    });
+  }
+
+  if (ctx.collateral?.status === "mismatch") {
+    throw new UserFacingError({
+      kind: "contract",
+      code: "CollateralMismatch",
+      message: "The market's collateral token does not match this app's configuration.",
+    });
+  }
+
+  if (ctx.collateral?.status === "error" && NETWORK_PASSPHRASE !== TESTNET_PASSPHRASE) {
+    throw new UserFacingError({
+      kind: "contract",
+      message: "Contract integrity could not be verified due to RPC connectivity issues. Signing disabled on mainnet.",
     });
   }
 

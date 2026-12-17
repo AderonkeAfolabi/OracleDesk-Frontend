@@ -2,6 +2,7 @@ import { rpcServer } from "./clients";
 import { NETWORK_PASSPHRASE, STELLAR_TOML_DOMAINS, TESTNET_PASSPHRASE } from "./config";
 import { validateHomeDomain } from "./home-domain";
 import { parseStrictToml, TomlParseError } from "./toml";
+import { DEFAULT_TOML_TIMEOUT_MS, fetchTomlText, MAX_TOML_BYTES } from "./toml-fetch";
 
 export { validateHomeDomain } from "./home-domain";
 
@@ -12,8 +13,8 @@ export { validateHomeDomain } from "./home-domain";
  * 1. Reads the issuer account's `home_domain` from Stellar RPC.
  * 2. Strictly validates the domain (plain public hostname, no IP/localhost/private).
  * 3. Fetches `https://<domain>/.well-known/stellar.toml` over HTTPS only,
- *    with `credentials: "omit"`, bounded body size, timeout, and same-host
- *    HTTPS-only redirects.
+ *    with `credentials: "omit"`, bounded body size, timeout, and HTTPS
+ *    redirects restricted to the home domain or one of its subdomains.
  * 4. Parses the TOML strictly and requires a `[[CURRENCIES]]` entry matching
  *    BOTH `code` and `issuer`.
  *
@@ -21,9 +22,6 @@ export { validateHomeDomain } from "./home-domain";
  * `"unverified"`).
  */
 
-export const DEFAULT_TOML_TIMEOUT_MS = 5_000;
-export const MAX_TOML_BYTES = 64 * 1024; // 64 KiB
-export const MAX_REDIRECTS = 3;
 export const VERIFIED_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 export const FAILURE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_CACHE_ENTRIES = 64;
@@ -35,6 +33,7 @@ export type IssuerVerificationResult =
       issuer: string;
       code: string;
       homeDomain: string;
+      tomlUrl?: string;
       orgName: string | null;
       checkedAt: number;
     }
@@ -94,213 +93,6 @@ async function defaultLoadHomeDomain(issuer: string): Promise<string | null> {
   return null;
 }
 
-async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
-  const contentLength = res.headers.get("content-length");
-  if (contentLength !== null) {
-    const len = Number(contentLength);
-    if (Number.isFinite(len) && len > maxBytes) {
-      throw new Error("OVERSIZED");
-    }
-  }
-
-  if (res.body && typeof res.body.getReader === "function") {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            void reader.cancel();
-            throw new Error("OVERSIZED");
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new TextDecoder("utf-8").decode(merged);
-  }
-
-  const text = await res.text();
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
-    throw new Error("OVERSIZED");
-  }
-  return text;
-}
-
-async function fetchStellarToml(
-  domain: string,
-  fetchImpl: typeof fetch,
-  timeoutMs: number,
-  maxBytes: number,
-): Promise<{ ok: true; text: string } | { ok: false; result: IssuerVerificationResultWithoutCheckedAt }> {
-  let currentUrl = `https://${domain}/.well-known/stellar.toml`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      let res: Response;
-      try {
-        res = await fetchImpl(currentUrl, {
-          method: "GET",
-          credentials: "omit",
-          redirect: "manual",
-          signal: controller.signal,
-          headers: { Accept: "text/plain, application/toml, */*;q=0.1" },
-        });
-      } catch (err) {
-        if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-          return {
-            ok: false,
-            result: {
-              status: "unverifiable",
-              reason: "timeout",
-              homeDomain: domain,
-              detail: `Timed out fetching stellar.toml from ${domain}.`,
-            },
-          };
-        }
-        return {
-          ok: false,
-          result: {
-            status: "unverifiable",
-            reason: "network-or-cors",
-            homeDomain: domain,
-            detail: `Could not fetch stellar.toml from ${domain} (network or CORS restriction).`,
-          },
-        };
-      }
-
-      if (res.type === "opaqueredirect") {
-        return {
-          ok: false,
-          result: {
-            status: "unverified",
-            reason: "bad-redirect",
-            homeDomain: domain,
-            detail: `stellar.toml on ${domain} returned an opaque redirect.`,
-          },
-        };
-      }
-
-      if (res.status >= 300 && res.status < 400) {
-        if (hop >= MAX_REDIRECTS) {
-          return {
-            ok: false,
-            result: {
-              status: "unverified",
-              reason: "bad-redirect",
-              homeDomain: domain,
-              detail: `Too many redirects fetching stellar.toml from ${domain}.`,
-            },
-          };
-        }
-        const location = res.headers.get("location");
-        if (!location) {
-          return {
-            ok: false,
-            result: {
-              status: "unverified",
-              reason: "bad-redirect",
-              homeDomain: domain,
-              detail: `Redirect without Location header from ${domain}.`,
-            },
-          };
-        }
-        let nextUrl: URL;
-        try {
-          nextUrl = new URL(location, currentUrl);
-        } catch {
-          return {
-            ok: false,
-            result: {
-              status: "unverified",
-              reason: "bad-redirect",
-              homeDomain: domain,
-              detail: `Malformed redirect URL from ${domain}.`,
-            },
-          };
-        }
-        if (nextUrl.protocol !== "https:" || nextUrl.hostname.toLowerCase() !== domain) {
-          return {
-            ok: false,
-            result: {
-              status: "unverified",
-              reason: "bad-redirect",
-              homeDomain: domain,
-              detail: `stellar.toml redirect to ${nextUrl.protocol}//${nextUrl.hostname} is not allowed.`,
-            },
-          };
-        }
-        currentUrl = nextUrl.toString();
-        continue;
-      }
-
-      if (!res.ok) {
-        return {
-          ok: false,
-          result: {
-            status: "unverified",
-            reason: "http-error",
-            homeDomain: domain,
-            detail: `${domain} returned HTTP ${res.status} for stellar.toml.`,
-          },
-        };
-      }
-
-      try {
-        const text = await readBoundedText(res, maxBytes);
-        return { ok: true, text };
-      } catch (err) {
-        if (err instanceof Error && err.message === "OVERSIZED") {
-          return {
-            ok: false,
-            result: {
-              status: "unverified",
-              reason: "oversized",
-              homeDomain: domain,
-              detail: `stellar.toml on ${domain} exceeded the ${maxBytes}-byte limit.`,
-            },
-          };
-        }
-        return {
-          ok: false,
-          result: {
-            status: "unverifiable",
-            reason: "network-or-cors",
-            homeDomain: domain,
-            detail: `Failed reading stellar.toml response from ${domain}.`,
-          },
-        };
-      }
-    }
-
-    return {
-      ok: false,
-      result: {
-        status: "unverified",
-        reason: "bad-redirect",
-        homeDomain: domain,
-        detail: `Too many redirects fetching stellar.toml from ${domain}.`,
-      },
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 interface CacheEntry {
   result: IssuerVerificationResult;
   expiresAt: number;
@@ -351,13 +143,13 @@ export async function verifyAssetIssuer(
 
   const cacheAndReturn = (result: IssuerVerificationResult): IssuerVerificationResult => {
     if (!deps.bypassCache) {
-      const ttl =
-        result.status === "unverifiable" && result.reason === "csp-blocked"
-          ? Number.POSITIVE_INFINITY
-          : result.status === "verified"
-            ? verifiedTtlMs
-            : failureTtlMs;
-      setBoundedCache(cacheKey, { result, expiresAt: currentTime + ttl });
+      const ttl = result.status === "verified" ? verifiedTtlMs : failureTtlMs;
+      const offlineNetworkFailure =
+        result.status === "unverifiable" &&
+        result.reason === "network-or-cors" &&
+        typeof navigator !== "undefined" &&
+        navigator.onLine === false;
+      if (!offlineNetworkFailure) setBoundedCache(cacheKey, { result, expiresAt: currentTime + ttl });
     }
     return result;
   };
@@ -393,26 +185,24 @@ export async function verifyAssetIssuer(
     });
   }
 
-  const allowedTomlDomains = deps.allowedTomlDomains ?? STELLAR_TOML_DOMAINS;
-  if (!allowedTomlDomains.includes(domain)) {
-    if (process.env.NODE_ENV === "development") {
-      console.warn(
-        `[issuer-verification] ${domain} is not in NEXT_PUBLIC_STELLAR_TOML_DOMAINS; development CSP allows this fetch.`,
-      );
-    } else {
-      return cacheAndReturn({
-        status: "unverifiable",
-        reason: "csp-blocked",
-        homeDomain: domain,
-        detail: `${domain} is not in NEXT_PUBLIC_STELLAR_TOML_DOMAINS, so this build cannot fetch its stellar.toml.`,
-        checkedAt: currentTime,
-      });
-    }
-  }
-
-  const fetched = await fetchStellarToml(domain, fetchImpl, timeoutMs, maxBytes);
+  const fetched = await fetchTomlText(domain, { fetchImpl, timeoutMs, maxBytes });
   if (!fetched.ok) {
-    return cacheAndReturn({ ...fetched.result, checkedAt: currentTime });
+    const { failure } = fetched;
+    const result: Omit<IssuerVerificationResult, "checkedAt"> = failure.kind === "bad-redirect"
+      ? {
+          status: "unverified",
+          reason: "bad-redirect",
+          homeDomain: domain,
+          detail: `stellar.toml for ${domain} redirected to ${failure.finalUrl}, which is outside ${domain}.`,
+        }
+      : failure.kind === "http-error"
+        ? { status: "unverified", reason: "http-error", homeDomain: domain, detail: `${domain} returned HTTP ${failure.status} for stellar.toml.` }
+        : failure.kind === "oversized"
+          ? { status: "unverified", reason: "oversized", homeDomain: domain, detail: `stellar.toml on ${domain} exceeded the ${maxBytes}-byte limit.` }
+          : failure.kind === "timeout"
+            ? { status: "unverifiable", reason: "timeout", homeDomain: domain, detail: `Timed out fetching stellar.toml from ${domain}.` }
+            : { status: "unverifiable", reason: "network-or-cors", homeDomain: domain, detail: `Could not read stellar.toml from ${domain}. The server may be down, or it may be missing the Access-Control-Allow-Origin header that SEP-1 requires.` };
+    return cacheAndReturn({ ...result, checkedAt: currentTime });
   }
 
   let parsed: Record<string, unknown>;
@@ -470,6 +260,7 @@ export async function verifyAssetIssuer(
     issuer,
     code,
     homeDomain: domain,
+    tomlUrl: fetched.finalUrl,
     orgName,
     checkedAt: currentTime,
   });

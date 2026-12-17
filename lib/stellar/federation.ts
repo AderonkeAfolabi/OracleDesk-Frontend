@@ -1,4 +1,5 @@
 import { StrKey } from "@stellar/stellar-sdk";
+import { fetchTomlText } from "./toml-fetch";
 
 /**
  * SEP-2 federation lookup (issue #268). A federation server only *proposes*
@@ -78,9 +79,18 @@ export function federationServerOf(toml: string, domain: string): string | null 
 }
 
 async function serverFor(domain: string, deps: Deps): Promise<string> {
-  const toml = await fetchCapped(`https://${domain}/.well-known/stellar.toml`, MAX_TOML, deps)
-    .catch((error) => { throw error instanceof FederationError && error.code !== "bad-response" ? error : new FederationError("no-toml"); });
-  if (toml.status !== 200) throw new FederationError("no-toml");
+  const toml = await fetchTomlText(domain, {
+    fetchImpl: deps.fetch,
+    timeoutMs: deps.timeoutMs,
+    maxBytes: MAX_TOML,
+  });
+  if (!toml.ok) {
+    if (toml.failure.kind === "timeout") throw new FederationError("timeout");
+    if (toml.failure.kind === "network-or-cors" && typeof navigator !== "undefined" && navigator.onLine === false) {
+      throw new FederationError("offline");
+    }
+    throw new FederationError("no-toml");
+  }
   const server = federationServerOf(toml.text, domain);
   if (!server) throw new FederationError("no-server");
   return server;

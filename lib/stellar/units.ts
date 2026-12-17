@@ -3,6 +3,35 @@ export const USDC_DECIMALS = 7;
 export const USDC_UNIT = 10n ** BigInt(USDC_DECIMALS);
 export const BPS = 10_000n;
 
+export interface AmountUnit {
+  decimals: number;
+  symbol: string;
+}
+
+export const BUNDLE_UNIT: AmountUnit = { decimals: USDC_DECIMALS, symbol: "USDC" };
+
+let activeCollateralUnit: AmountUnit = BUNDLE_UNIT;
+
+function assertAmountUnit(unit: AmountUnit): void {
+  if (!Number.isInteger(unit.decimals) || unit.decimals < 0 || unit.decimals > 18 || !unit.symbol.trim()) {
+    throw new RangeError("Amount unit must have a symbol and between 0 and 18 decimals.");
+  }
+}
+
+export function setActiveCollateralUnit(unit: AmountUnit): void {
+  assertAmountUnit(unit);
+  activeCollateralUnit = { decimals: unit.decimals, symbol: unit.symbol };
+}
+
+export function getActiveCollateralUnit(): AmountUnit {
+  return activeCollateralUnit;
+}
+
+export function amountUnitScale(unit: AmountUnit = activeCollateralUnit): bigint {
+  assertAmountUnit(unit);
+  return 10n ** BigInt(unit.decimals);
+}
+
 /**
  * Floor of `(a * b) / c` in integer arithmetic. Throws RangeError when
  * `a < 0n`, `b < 0n` or `c <= 0n`.
@@ -56,8 +85,13 @@ export function parseDecimalAscii(input: string, decimals: number, unit = "USDC"
  * Rejects exponents ("1e5"), signs, spaces inside, empty strings and more
  * than 7 decimal places. Never goes through a float.
  */
+export function parseAmount(input: string, unit: AmountUnit = activeCollateralUnit): bigint {
+  assertAmountUnit(unit);
+  return parseDecimalAscii(input, unit.decimals, unit.symbol);
+}
+
 export function parseUsdc(input: string): bigint {
-  return parseDecimalAscii(input, USDC_DECIMALS);
+  return parseAmount(input);
 }
 
 /** Like parseUsdc but returns null instead of throwing. */
@@ -93,7 +127,18 @@ function formatFixed(
  * `minDecimals` asks for some; `maxDecimals` truncates (never rounds up).
  */
 export function formatUsdc(raw: bigint, opts: { minDecimals?: number; maxDecimals?: number; grouping?: boolean } = {}): string {
-  return formatFixed(raw, USDC_DECIMALS, opts);
+  return formatAmount(raw, activeCollateralUnit, opts);
+}
+
+export function formatAmount(
+  raw: bigint,
+  unit: AmountUnit = activeCollateralUnit,
+  opts: { minDecimals?: number; maxDecimals?: number; grouping?: boolean } = {},
+): string {
+  assertAmountUnit(unit);
+  const maxDecimals = Math.max(0, Math.min(opts.maxDecimals ?? unit.decimals, unit.decimals));
+  const minDecimals = Math.max(0, Math.min(opts.minDecimals ?? 0, maxDecimals));
+  return formatFixed(raw, unit.decimals, { ...opts, minDecimals, maxDecimals });
 }
 
 /**

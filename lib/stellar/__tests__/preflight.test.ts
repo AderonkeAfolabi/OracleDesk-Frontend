@@ -133,6 +133,27 @@ describe("preflightRedeem", () => {
     ).toBe("unknown");
     expect(preflightRedeem({}).ok).toBe("unknown");
   });
+
+  it("blocks closed and finalizable redemption windows unless the race is confirmed", () => {
+    const finalMarket = market({ status: { tag: "Resolved", values: [{ tag: "Yes", values: undefined }] } });
+    const positionWithValue = position(1n);
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "closed", deadline: 10n, legacy: false },
+    })).toMatchObject({ ok: false, failures: [{ code: "RedemptionClosed" }] });
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "finalizable", deadline: 10n, legacy: false },
+    })).toMatchObject({ ok: false, failures: [{ code: "RedemptionClosing" }] });
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "finalizable", deadline: 10n, legacy: false },
+      allowFinalizableRace: true,
+    }).ok).toBe(true);
+  });
 });
 
 it("shares friendly text with simulation errors", () => {

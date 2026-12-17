@@ -4,6 +4,7 @@ import { calcBuy, calcSell, MAX_SETS } from "./generated/fpmm";
 import { messageFor } from "@/lib/errors/messages";
 import type { OutcomeTag } from "./clients";
 import { checkBreakers } from "./breaker";
+import type { RedemptionWindow } from "./redemption-window";
 
 export type PreflightCode =
   | "Paused"
@@ -16,6 +17,8 @@ export type PreflightCode =
   | "MarketTooLarge"
   | "InsufficientShares"
   | "NothingToRedeem"
+  | "RedemptionClosed"
+  | "RedemptionClosing"
   | "InsufficientBalance"
   | "PriceImpactTooHigh"
   | "PriceBandExceeded";
@@ -43,6 +46,8 @@ export interface PreflightInput {
   usdcBalance?: bigint;
   breaker?: BreakerConfig | null;
   band?: BandState | null;
+  window?: RedemptionWindow;
+  allowFinalizableRace?: boolean;
 }
 
 const ERROR_NUMBERS = new Map(
@@ -52,7 +57,11 @@ const ERROR_NUMBERS = new Map(
 function failure(code: PreflightCode): PreflightFailure {
   const message = code === "InsufficientBalance"
     ? messageFor("kind.insufficient-balance")
-    : messageFor(`contract.marketCore.${code}`);
+    : code === "RedemptionClosed"
+      ? "Redemption closed. Unredeemed shares were swept."
+      : code === "RedemptionClosing"
+        ? "The redemption window has ended. Anyone can now close this market. Redeem immediately."
+        : messageFor(`contract.marketCore.${code}`);
   return {
     code,
     message,
@@ -188,6 +197,10 @@ export function preflightRedeem(input: PreflightInput): Preflight {
   else if (input.marketIsStale) missing.push("fresh market");
   else if (!input.market) missing.push("market");
   else if (input.market.status.tag === "Open") failures.push(failure("NotFinal"));
+
+  if (input.window?.phase === "closed") failures.push(failure("RedemptionClosed"));
+  else if (input.window?.phase === "finalizable" && !input.allowFinalizableRace) failures.push(failure("RedemptionClosing"));
+  else if (input.window?.phase === "unknown") missing.push("ledger time");
 
   if (input.position === undefined) missing.push("position");
   else if (input.position.yes === 0n && input.position.no === 0n) {
