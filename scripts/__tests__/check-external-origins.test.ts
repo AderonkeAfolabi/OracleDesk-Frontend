@@ -5,6 +5,7 @@ import {
   normalizeEscapes,
   parseAllowlist,
 } from "../lib/external-origins.mjs";
+import { connectOrigins } from "../../lib/security/connect-origins.mjs";
 
 const allowed = configuredOrigins({} as NodeJS.ProcessEnv);
 
@@ -25,6 +26,35 @@ describe("external origin scanner", () => {
   it("allows configured api and rpc origins", () => {
     const code = 'fetch("http://localhost:8000/api/v1/markets"); rpc("https://soroban-testnet.stellar.org");';
     expect(findFindings(code, { allowedOrigins: allowed })).toEqual([]);
+  });
+
+  it("uses the shared connect-src origins plus the explorer origin", () => {
+    const env = {
+      NEXT_PUBLIC_API_URL: "https://api.example.com/api/v1",
+      NEXT_PUBLIC_STELLAR_RPC_URL: "https://rpc.example.com",
+      NEXT_PUBLIC_STELLAR_RPC_URLS: "https://failover.example.com/rpc",
+      NEXT_PUBLIC_IPFS_GATEWAY_URL: "https://gateway.example.com/ipfs",
+      NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS: "https://trustless.example.com,https://gateway.example.com",
+      NEXT_PUBLIC_STELLAR_TOML_DOMAINS: "centre.io,www.centre.io",
+      NEXT_PUBLIC_X402_URL: "https://x402.example.com",
+      NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: "project",
+      NEXT_PUBLIC_STELLAR_EXPLORER_URL: "https://explorer.example.com/explorer/public",
+      NODE_ENV: "production",
+    };
+    const expected = new Set(
+      connectOrigins({
+        apiUrl: env.NEXT_PUBLIC_API_URL,
+        rpcUrls: [env.NEXT_PUBLIC_STELLAR_RPC_URL, env.NEXT_PUBLIC_STELLAR_RPC_URLS],
+        ipfsGateways: [env.NEXT_PUBLIC_IPFS_GATEWAY_URL],
+        trustlessGateways: ["https://trustless.example.com", "https://gateway.example.com"],
+        x402Url: env.NEXT_PUBLIC_X402_URL,
+        tomlDomains: ["centre.io", "www.centre.io"],
+        walletConnect: true,
+        dev: false,
+      }).filter((origin) => origin !== "'self'"),
+    );
+    expected.add("https://explorer.example.com");
+    expect(configuredOrigins(env as NodeJS.ProcessEnv)).toEqual(expected);
   });
 
   it("warns on plain string literals unless strict", () => {

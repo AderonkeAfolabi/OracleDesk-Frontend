@@ -38,6 +38,8 @@ const raw = (nodeEnv: RawConfig["nodeEnv"]): RawConfig => ({
   paymentsRecipient: env.NEXT_PUBLIC_PAYMENTS_RECIPIENT || deployments.contracts.treasury,
   adminAddresses: env.NEXT_PUBLIC_ADMIN_ADDRESSES,
   ipfsGateway: env.NEXT_PUBLIC_IPFS_GATEWAY_URL,
+  trustlessGateways: env.NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS,
+  tomlDomains: env.NEXT_PUBLIC_STELLAR_TOML_DOMAINS,
   x402Url: env.NEXT_PUBLIC_X402_URL,
   dailyPassPriceUsdc: env.NEXT_PUBLIC_DAILY_PASS_PRICE_USDC,
   nodeEnv,

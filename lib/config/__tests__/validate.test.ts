@@ -106,6 +106,21 @@ describe("validateConfig", () => {
     })).ok).toBe(true);
   });
 
+  it("validates configured stellar.toml domains as public hostnames", () => {
+    expect(validateConfig(base({ tomlDomains: "centre.io,www.centre.io" })).ok).toBe(true);
+    for (const tomlDomains of ["127.0.0.1", "localhost"]) {
+      const result = validateConfig(base({ tomlDomains }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.problems[0].key).toBe("NEXT_PUBLIC_STELLAR_TOML_DOMAINS");
+    }
+  });
+
+  it("validates the trustless gateway scheme and maximum count", () => {
+    expect(validateConfig(base({ trustlessGateways: "https://trustless.example,https://ipfs.io" })).ok).toBe(true);
+    expect(validateConfig(base({ trustlessGateways: "http://gateway.example" })).ok).toBe(false);
+    expect(validateConfig(base({ trustlessGateways: Array(6).fill("https://gateway.example").join(",") })).ok).toBe(false);
+  });
+
   it("requires a positive, parseable daily pass price", () => {
     expect(validateConfig(base({ dailyPassPriceUsdc: "0" })).ok).toBe(false);
     expect(validateConfig(base({ dailyPassPriceUsdc: "-1" })).ok).toBe(false);

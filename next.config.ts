@@ -1,7 +1,16 @@
 import type { NextConfig } from "next";
 import { execSync } from "node:child_process";
-import { API_URL, IPFS_GATEWAY, RPC_URL, X402_URL } from "./lib/stellar/config";
+import {
+  API_URL,
+  IPFS_GATEWAYS,
+  IPFS_TRUSTLESS_GATEWAYS,
+  RPC_URLS,
+  STELLAR_TOML_DOMAINS,
+  WALLETCONNECT_PROJECT_ID,
+  X402_URL,
+} from "./lib/stellar/config";
 import { buildCsp } from "./lib/security/csp";
+import { connectOrigins } from "./lib/security/connect-origins.mjs";
 
 /**
  * Deterministic build ID generation.
@@ -37,11 +46,19 @@ const isDev = process.env.NODE_ENV !== "production";
 const reportUri = process.env.NEXT_PUBLIC_CSP_REPORT_URL?.trim() || "";
 const enforce = process.env.NEXT_PUBLIC_CSP_ENFORCE === "1" || process.env.NEXT_PUBLIC_CSP_ENFORCE === "true";
 
-const csp = buildCsp({
+const connectSources = connectOrigins({
   apiUrl: API_URL,
-  rpcUrl: RPC_URL,
-  ipfsGateway: IPFS_GATEWAY,
+  rpcUrls: RPC_URLS,
+  ipfsGateways: IPFS_GATEWAYS,
+  trustlessGateways: IPFS_TRUSTLESS_GATEWAYS,
   x402Url: X402_URL,
+  tomlDomains: STELLAR_TOML_DOMAINS,
+  walletConnect: Boolean(WALLETCONNECT_PROJECT_ID),
+  dev: isDev,
+});
+
+const csp = buildCsp({
+  connectSources,
   reportUri,
   dev: isDev,
 });
@@ -53,6 +70,7 @@ const cspValue = enforce
 
 const securityHeaders = [
   { key: enforce ? "Content-Security-Policy" : "Content-Security-Policy-Report-Only", value: cspValue },
+  ...(reportUri ? [{ key: "Reporting-Endpoints", value: `csp-endpoint="${reportUri}"` }] : []),
   { key: "X-Frame-Options", value: "DENY" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   {

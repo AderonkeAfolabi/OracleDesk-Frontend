@@ -1,6 +1,8 @@
+import { connectOrigins } from "../../lib/security/connect-origins.mjs";
+
 /**
  * Pure helpers for scripts/check-external-origins.mjs. The build output is
- * scanned for origins outside the configured API/RPC/IPFS/x402/explorer set.
+ * scanned for origins outside the configured API/RPC/IPFS/trustless/TOML/x402/explorer set.
  */
 
 /** Unescape the URL escaping Next emits in RSC payloads (`https:\/\/`). */
@@ -51,19 +53,21 @@ export function configuredOrigins(env = process.env) {
   const api = env.NEXT_PUBLIC_API_URL?.trim() || "http://localhost:8000/api/v1";
   const rpc = env.NEXT_PUBLIC_STELLAR_RPC_URL?.trim() || "https://soroban-testnet.stellar.org";
   const explorer = env.NEXT_PUBLIC_STELLAR_EXPLORER_URL?.trim() || "https://stellar.expert/explorer/testnet";
-  const gateways = (env.NEXT_PUBLIC_IPFS_GATEWAY_URL?.trim() || "https://ipfs.io/ipfs,https://dweb.link/ipfs,https://gateway.pinata.cloud/ipfs")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  const extraRpc = (env.NEXT_PUBLIC_STELLAR_RPC_URLS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
-  const x402 = env.NEXT_PUBLIC_X402_URL?.trim();
-  const socket = api.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
-
-  return new Set(
-    [api, socket, rpc, ...extraRpc, explorer, ...gateways, x402]
-      .map((value) => (value ? originOf(value) : null))
-      .filter(Boolean),
-  );
+  const split = (value) => (value ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  const ipfs = env.NEXT_PUBLIC_IPFS_GATEWAY_URL?.trim() || "https://ipfs.io/ipfs";
+  const origins = connectOrigins({
+    apiUrl: api,
+    rpcUrls: [rpc, ...split(env.NEXT_PUBLIC_STELLAR_RPC_URLS)],
+    ipfsGateways: split(ipfs),
+    trustlessGateways: split(env.NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS),
+    x402Url: env.NEXT_PUBLIC_X402_URL?.trim() || "",
+    tomlDomains: split(env.NEXT_PUBLIC_STELLAR_TOML_DOMAINS),
+    walletConnect: Boolean(env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID?.trim()),
+    dev: env.NODE_ENV !== "production",
+  }).filter((origin) => origin !== "'self'");
+  const explorerOrigin = originOf(explorer);
+  if (explorerOrigin) origins.push(explorerOrigin);
+  return new Set(origins);
 }
 
 /**

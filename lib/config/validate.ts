@@ -1,5 +1,6 @@
 import { StrKey } from "@stellar/stellar-sdk";
 import { parseUsdc } from "../stellar/units";
+import { validateHomeDomain } from "../stellar/home-domain";
 
 /**
  * Pure validation for the public configuration. Used at module load in
@@ -40,6 +41,8 @@ export interface RawConfig {
   paymentsRecipient?: string;
   adminAddresses?: string;
   ipfsGateway?: string;
+  trustlessGateways?: string;
+  tomlDomains?: string;
   x402Url?: string;
   dailyPassPriceUsdc?: string;
   nodeEnv: NodeEnv;
@@ -55,6 +58,8 @@ export interface ValidConfig {
   paymentsRecipient: ContractOrAccount;
   adminAddresses: AccountAddress[];
   ipfsGateways: UrlString[];
+  trustlessGateways: UrlString[];
+  tomlDomains: string[];
   x402Url: UrlString | "";
   dailyPassPriceUsdc: string;
   dailyPassPriceRaw: bigint;
@@ -362,6 +367,35 @@ export function validateConfig(raw: RawConfig): ValidationResult {
   }
   if (!ipfsGateways.length) ipfsGateways.push(DEFAULT_IPFS_GATEWAY as UrlString);
 
+  const trustlessGateways: UrlString[] = [];
+  const trustlessRaw = raw.trustlessGateways?.trim() ?? "";
+  const trustlessEntries = trustlessRaw.split(",").map((entry) => entry.trim()).filter(Boolean);
+  if (trustlessEntries.length > MAX_IPFS_GATEWAYS) {
+    problems.push(problem("NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS", trustlessRaw, `must contain at most ${MAX_IPFS_GATEWAYS} gateways`));
+  }
+  for (const entry of trustlessEntries.slice(0, MAX_IPFS_GATEWAYS)) {
+    const urlProblem = checkUrl("NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS", entry, { allowPath: true });
+    if (urlProblem) {
+      problems.push(urlProblem);
+      continue;
+    }
+    if (env !== "development" && new URL(entry).protocol !== "https:") {
+      problems.push(problem("NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS", entry, "must use https outside development"));
+      continue;
+    }
+    if (!trustlessGateways.includes(entry as UrlString)) trustlessGateways.push(entry as UrlString);
+  }
+
+  const tomlDomains: string[] = [];
+  for (const entry of (raw.tomlDomains ?? "").split(",").map((domain) => domain.trim()).filter(Boolean)) {
+    const domain = validateHomeDomain(entry);
+    if (!domain) {
+      problems.push(problem("NEXT_PUBLIC_STELLAR_TOML_DOMAINS", entry, "must be a lowercase public hostname with at least two labels"));
+      continue;
+    }
+    if (!tomlDomains.includes(domain)) tomlDomains.push(domain);
+  }
+
   const x402Url = raw.x402Url?.trim() ?? "";
   if (x402Url) {
     const urlProblem = checkUrl("NEXT_PUBLIC_X402_URL", x402Url, { allowEmpty: true, allowPath: true });
@@ -397,6 +431,8 @@ export function validateConfig(raw: RawConfig): ValidationResult {
       paymentsRecipient: paymentsRecipient as ContractOrAccount,
       adminAddresses,
       ipfsGateways,
+      trustlessGateways,
+      tomlDomains,
       x402Url: (x402Url || "") as UrlString | "",
       dailyPassPriceUsdc,
       dailyPassPriceRaw,
