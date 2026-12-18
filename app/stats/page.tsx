@@ -3,25 +3,37 @@ import { Icon, type IconName } from "@/components/ui/icon";
 
 import React, { useState, useEffect, useRef } from "react";
 import { usePlatformStats } from "@/lib/hooks/usePortfolio";
-import { floatUsdcToRaw, formatUsdcDisplay } from "@/lib/format/money";
+import { formatUsdcDisplay } from "@/lib/format/money";
+import { pickRaw } from "@/lib/format/raw";
 import { DemoBadge } from "@/components/ui/demo-badge";
 import { DataTable, type ColumnDef } from "@/components/ui/data-table";
 import { CalibrationChart } from "@/components/charts/calibration-chart";
 import { handleMessage } from "@/lib/analytics/calibration.worker";
 import type { GroupStats } from "@/lib/analytics/calibration";
 import { useCalibrationData, useInView, type Policy } from "@/lib/analytics/useCalibrationData";
+import { useLatency, useIndexerLedger, useCountChecks, deriveReliability } from "@/lib/hooks/useDiagnostics";
+import { NetworkEventFeed } from "@/components/stats/network-event-feed";
 
 const KPIStats = () => {
   const { data: statsData, isLoading } = usePlatformStats();
   
   const show = (v: string | undefined) => (isLoading ? "..." : v ?? "—");
-  const copyVolumeRaw = statsData ? floatUsdcToRaw(statsData.totalCopyVolume) : null;
+  const copyPicked = statsData
+    ? pickRaw(statsData.totalCopyVolumeRaw, statsData.totalCopyVolume, "stats.totalCopyVolume")
+    : { raw: null, approximate: false };
+  const copyVolumeRaw = copyPicked.raw;
   const stats: Array<{ label: string; value: string; change?: string; status?: string }> = [
     { label: "Subscriber Count", value: show(statsData?.subscriberCount.toLocaleString()) },
     {
       label: "Total Copy Volume",
-      value: show(copyVolumeRaw !== null ? formatUsdcDisplay(copyVolumeRaw) : undefined),
-      status: statsData ? "backend record" : undefined,
+      value: show(
+        copyVolumeRaw !== null
+          ? copyPicked.approximate
+            ? `≈${formatUsdcDisplay(copyVolumeRaw)}`
+            : formatUsdcDisplay(copyVolumeRaw)
+          : undefined,
+      ),
+      status: statsData ? (copyPicked.approximate ? "approximate" : "exact raw") : undefined,
     },
     { label: "Markets", value: show(statsData?.marketCount.toLocaleString()), status: statsData ? `${statsData.onChainMarketCount} on-chain` : undefined },
     { label: "Reasoning Traces", value: show(statsData?.traceCount.toLocaleString()) },
@@ -157,82 +169,41 @@ const TopTrades = () => {
 };
 
 const ProtocolReliability = () => {
-  const stats = [
-    { label: "Active Nodes", value: "1,024 / 1,024" },
-    { label: "Network Uptime", value: "99.998%" },
-    { label: "Consensus Latency", value: "42ms" },
-    { label: "Message Thruput", value: "14.2k tx/s" },
-  ];
+  const { data: latency, isLoading: latencyLoading } = useLatency();
+  const indexerLedger = useIndexerLedger();
+  const { checks, isLoading: checksLoading } = useCountChecks();
+  const { status, rows } = deriveReliability({
+    rpcMs: latency?.rpcMs ?? null,
+    backendMs: latency?.backendMs ?? null,
+    latestLedger: latency?.latestLedger ?? null,
+    indexerLedger,
+    checks,
+    isLoading: latencyLoading || checksLoading,
+  });
+  const statusLabel =
+    status === "operational" ? "Operational" : status === "degraded" ? "Degraded" : status === "down" ? "Down" : "Unknown";
+  const statusColor =
+    status === "operational" ? "text-secondary" : status === "degraded" ? "text-tertiary" : status === "down" ? "text-error" : "text-surface-variant";
+  const dotColor =
+    status === "operational" ? "bg-secondary" : status === "degraded" ? "bg-tertiary" : status === "down" ? "bg-error" : "bg-surface-variant";
 
   return (
     <div className="bg-white border border-outline-variant rounded-lg p-6 hover:shadow-md transition-all">
       <div className="flex justify-between items-center mb-6">
-        <h3 id="protocol-reliability-heading" className="font-headline-sm text-headline-sm text-on-surface flex items-center gap-2">Protocol Reliability <DemoBadge /></h3>
+        <h3 id="protocol-reliability-heading" className="font-headline-sm text-headline-sm text-on-surface flex items-center gap-2">Protocol Reliability</h3>
         <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-secondary"></span>
-          <span className="font-label-caps text-label-caps text-secondary">Operational</span>
+          <span className={`w-2 h-2 rounded-full ${dotColor}`}></span>
+          <span className={`font-label-caps text-label-caps ${statusColor}`}>{statusLabel}</span>
         </div>
       </div>
       <dl aria-labelledby="protocol-reliability-heading" className="space-y-4">
-        {stats.map((stat) => (
+        {rows.map((stat) => (
           <div key={stat.label} className="flex justify-between items-end border-b border-outline-variant pb-2">
             <dt className="text-on-surface-variant font-label-caps text-label-caps">{stat.label}</dt>
             <dd className="font-data-mono text-data-mono tabular-nums">{stat.value}</dd>
           </div>
         ))}
       </dl>
-    </div>
-  );
-};
-
-const LiveTerminal = () => {
-  const [logs, setLogs] = useState([
-    { time: "14:22:01", type: "INFO", message: "New swap sequence initiated by node 0x7E...42", typeColor: "text-primary" },
-    { time: "14:22:02", type: "INFO", message: "Copy trade executed: 2,400 USDC on YES", typeColor: "text-primary" },
-    { time: "14:22:05", type: "EVENT", message: "Block 19,420,112 validated in 1.1s", typeColor: "text-secondary" },
-    { time: "14:22:09", type: "INFO", message: "Oracle price sync complete (BTC/USD: $42,104.20)", typeColor: "text-primary" },
-    { time: "14:22:11", type: "WARN", message: "Slight latency increase in Region: EU-WEST", typeColor: "text-destructive" },
-    { time: "14:22:14", type: "INFO", message: "Fee distribution cycle triggered: $12,402 to builders", typeColor: "text-primary" },
-  ]);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const now = new Date();
-      const time = now.getHours().toString().padStart(2, '0') + ':' + 
-                   now.getMinutes().toString().padStart(2, '0') + ':' + 
-                   now.getSeconds().toString().padStart(2, '0');
-      
-      const newLogs = [
-        { time, type: "INFO", message: `Node 0x${Math.random().toString(16).slice(2, 6)} synchronized successfully`, typeColor: "text-primary" },
-        { time, type: "EVENT", message: `New consensus reached on block ${Math.floor(Math.random() * 20000000)}`, typeColor: "text-secondary" },
-        { time, type: "INFO", message: "Transaction batch verified on-chain", typeColor: "text-primary" }
-      ];
-      
-      setLogs(prev => [...prev.slice(-6), newLogs[Math.floor(Math.random() * newLogs.length)]]);
-    }, 3000);
-    return () => clearInterval(interval);
-  }, []);
-
-  return (
-    <div className="bg-on-background text-primary p-6 rounded-lg font-data-mono text-[11px] h-[320px] overflow-hidden flex flex-col shadow-2xl">
-      <div className="flex items-center justify-between mb-4 border-b border-white/10 pb-2">
-        <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-secondary animate-pulse"></span>
-          <span className="text-white/70 font-bold uppercase tracking-widest text-[10px]">Network Trace</span>
-          <DemoBadge />
-        </div>
-        <span className="text-white/30 text-[9px]">v4.2.1-STABLE</span>
-      </div>
-      <div className="flex-1 space-y-2 overflow-y-auto custom-scrollbar pe-2">
-        {logs.map((log, i) => (
-          <div key={i} className="flex gap-3 animate-in fade-in slide-in-from-left duration-500">
-            <span className="text-white/20 whitespace-nowrap">[{log.time}]</span>
-            <span className={`font-bold whitespace-nowrap ${log.typeColor}`}>{log.type}</span>
-            <span className="text-white/80">{log.message}</span>
-          </div>
-        ))}
-        <div className="text-white/50 animate-pulse">_</div>
-      </div>
     </div>
   );
 };
@@ -445,7 +416,7 @@ export default function StatsPage() {
       {/* Protocol Reliability & Terminal */}
       <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <ProtocolReliability />
-        <LiveTerminal />
+        <NetworkEventFeed />
       </section>
 
       {/* Institutional Transparency */}

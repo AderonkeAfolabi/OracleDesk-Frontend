@@ -26,10 +26,25 @@ import {
 import { useContractCheck } from "@/lib/learn/useContractCheck";
 import { depthCurve } from "@/lib/stellar/depth";
 import { seedReserves, BPS } from "@/lib/stellar/generated/fpmm";
-import { formatUsdc, USDC_UNIT } from "@/lib/stellar/units";
+import { formatUsdc, USDC_UNIT, tryParseUsdc, parseUsdc, DecimalParseError } from "@/lib/stellar/units";
 import { formatUsdcDisplay, formatBps } from "@/lib/format/money";
+import { numberSymbols } from "@/lib/format/locale";
 import { LiveRegion } from "@/components/ui/live-region";
 import { parseFpmmParams } from "@/lib/routes";
+
+/** Normalize locale separators then parse as USDC base units. */
+function parseLocaleUsdc(input: string, locale: string): { raw: bigint | null; error?: string } {
+  const { decimal, group } = numberSymbols(locale);
+  const ascii = input.trim().split(group).join("").replace(decimal, ".");
+  try {
+    return { raw: parseUsdc(ascii) };
+  } catch (e) {
+    return {
+      raw: null,
+      error: e instanceof DecimalParseError ? e.reason : "format",
+    };
+  }
+}
 
 export default function FpmmExplainerClient() {
   const searchParams = useSearchParams();
@@ -47,7 +62,7 @@ export default function FpmmExplainerClient() {
   // Default to 10 USDC input if not provided
   const [amountInput, setAmountInput] = useState<string>(
     initialAmountRaw && BigInt(initialAmountRaw) > 0n
-      ? (Number(initialAmountRaw) / 10_000_000).toString()
+      ? formatUsdc(BigInt(initialAmountRaw))
       : "10"
   );
   const [slippageBps, setSlippageBps] = useState<number>(initialSlippage);
@@ -62,24 +77,22 @@ export default function FpmmExplainerClient() {
   const marketsQuery = useOnChainMarkets(20);
   const liveMarketQuery = useOnChainMarket(selectedMarketId || null);
 
+  const amountParsed = useMemo(() => parseLocaleUsdc(amountInput, "en"), [amountInput]);
+  const amountError = amountParsed.raw === null ? amountParsed.error : undefined;
+
   const amountRaw = useMemo(() => {
-    try {
-      const num = parseFloat(amountInput);
-      if (Number.isNaN(num) || num <= 0) return 10n * USDC_UNIT;
-      return BigInt(Math.floor(num * 10_000_000));
-    } catch {
-      return 10n * USDC_UNIT;
-    }
-  }, [amountInput]);
+    if (amountParsed.raw !== null && amountParsed.raw > 0n) return amountParsed.raw;
+    return 10n * USDC_UNIT;
+  }, [amountParsed.raw]);
 
   const pool: PoolState = useMemo(() => {
     if (sandboxMode || !selectedMarketId || !liveMarketQuery.data) {
-      const y = parseFloat(sandboxYes) || 1000;
-      const n = parseFloat(sandboxNo) || 1000;
+      const y = tryParseUsdc(sandboxYes) ?? 1000n * USDC_UNIT;
+      const n = tryParseUsdc(sandboxNo) ?? 1000n * USDC_UNIT;
       const f = parseInt(sandboxFeeBps, 10) || 100;
       return {
-        reserveYes: BigInt(Math.floor(y * 10_000_000)),
-        reserveNo: BigInt(Math.floor(n * 10_000_000)),
+        reserveYes: y,
+        reserveNo: n,
         feeBps: BigInt(Math.min(9900, Math.max(0, f))),
       };
     }
@@ -282,6 +295,13 @@ export default function FpmmExplainerClient() {
                 }}
                 className="w-full bg-surface border border-outline-variant rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:ring-1 focus:ring-primary"
               />
+              {amountError ? (
+                <p className="text-error text-xs mt-1" role="alert">
+                  {amountError === "too-many-decimals"
+                    ? "Too many decimal places (max 7)."
+                    : "Enter a valid amount."}
+                </p>
+              ) : null}
             </div>
 
             <div>

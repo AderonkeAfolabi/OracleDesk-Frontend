@@ -3,6 +3,11 @@ import { z } from "zod";
 /** Decimal-string raw amount. JSON numbers are rejected: precision may already be lost. */
 export const rawAmount = z.string().regex(/^\d{1,39}$/, "expected a decimal-string raw amount");
 
+/** Signed raw amount (NUMERIC(39,0) decimal string). Accepts a leading `-`. */
+export const RawAmountSchema = z
+  .string()
+  .regex(/^-?(0|[1-9]\d{0,38})$/, "raw amount");
+
 /** Decimal-string u64 id (at most 2^64 - 1). */
 export const u64Id = z
   .string()

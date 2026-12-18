@@ -7,13 +7,13 @@ import { useAddressPositions, useMyPositions } from "@/lib/hooks/useMyPositions"
 import { reconcileIndex } from "@/lib/stellar/wallet-market-index";
 import { useViewedAddress } from "@/lib/hooks/useViewedAddress";
 import {
-  floatUsdcToRaw,
   formatBps,
   formatProbability,
   formatSignedUsdc,
   formatUsdcDisplay,
   ratioBps,
 } from "@/lib/format/money";
+import { pickRaw, sumRaw } from "@/lib/format/raw";
 import { useTreasuryValuation } from "@/lib/portfolio/useValuation";
 import { formatUsdc, shortAddress } from "@/lib/stellar/units";
 import { validateWatchAddress } from "@/lib/stellar/identity";
@@ -40,67 +40,7 @@ import { ledgerClock } from "@/lib/stellar/ledger-clock";
 import { marketLedgerKey, positionLedgerKey } from "@/lib/stellar/ledger-entries";
 import { describeError } from "@/lib/stellar/errors";
 import { xdr } from "@stellar/stellar-sdk";
-
-const TerminalLog = () => {
-  const [logs, setLogs] = useState([
-    { text: "[2026-05-14 09:32:11] INITIALIZING ORACLE PROTOCOL...", color: "opacity-50" },
-    { text: "[SUCCESS] Market Resolution Detected: ETH_PRICE_MAY_26 -> YES (100.00%)", color: "text-secondary-fixed" },
-    { text: "[INFO] Wallet 0x8a1...f3e claimed 820.00 USDC in rewards.", color: "" },
-    { text: "[TRADE] Order Executed: SELL 500 'NO' Contracts on 'SpaceX_Mars_2026' at $0.42.", color: "" },
-    { text: "[PNL] Portfolio unrealized profit increased by 1.2% in last 60 minutes.", color: "" },
-    { text: "[SYSTEM] Syncing with Polymarket API... Node latency 14ms.", color: "text-surface-dim opacity-70" },
-    { text: "[SUCCESS] Limit order filled: 10,000 YES contracts @ $0.62.", color: "text-secondary-fixed" },
-  ]);
-
-  const terminalRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-      const newLogOptions = [
-        `[${time}] [HEARTBEAT] Pinged primary oracle cluster... 8ms`,
-        `[${time}] [UPDATE] Price Feed updated for BTC/USD: $64,210.04`,
-        `[${time}] [SECURE] Wallet session verified via ECDSA signature.`,
-        `[${time}] [INFO] New liquidity detected in Election markets.`
-      ];
-      const randomLog = newLogOptions[Math.floor(Math.random() * newLogOptions.length)];
-      setLogs(prev => [...prev.slice(-19), { text: randomLog, color: "text-surface-dim opacity-40 animate-pulse" }]);
-    }, 5000);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs]);
-
-  return (
-    <section className="lg:col-span-2 bg-on-background rounded shadow-lg overflow-hidden border border-outline">
-      <div className="px-4 py-3 border-b border-outline/30 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <div className="w-3 h-3 rounded-full bg-error"></div>
-          <div className="w-3 h-3 rounded-full bg-secondary-fixed"></div>
-          <div className="w-3 h-3 rounded-full bg-primary-fixed"></div>
-          <span className="font-data-mono text-[11px] text-surface-variant ms-4 uppercase tracking-widest">Transaction & Performance Log</span>
-        </div>
-        <Icon name="terminal" className="text-surface-variant text-[18px]" />
-      </div>
-      <div 
-        ref={terminalRef}
-        className="p-6 h-[400px] overflow-y-auto font-data-mono text-[12px] text-primary-fixed-dim leading-relaxed scrollbar-hide scroll-smooth"
-      >
-        {logs.map((log, i) => (
-          <div key={i} className={`mb-2 ${log.color}`}>
-            {log.text}
-          </div>
-        ))}
-        <div className="text-surface-dim opacity-40">... streaming real-time events ...</div>
-      </div>
-    </section>
-  );
-};
+import { RecentActivityLog } from "@/components/portfolio/recent-activity-log";
 
 /** One position as the table needs it: display strings plus typed sort keys. */
 interface PositionTableRow {
@@ -278,9 +218,21 @@ export default function PortfolioPage() {
   };
 
   const positionRows: PositionTableRow[] = positions.map((pos) => {
-    const costRaw = floatUsdcToRaw(pos.size);
-    const pnlRaw = pos.pnl !== null ? floatUsdcToRaw(pos.pnl) : null;
-    const returnBps = pnlRaw !== null && costRaw !== null && costRaw > 0n ? ratioBps(pnlRaw, costRaw) : null;
+    const cost = pickRaw(pos.costBasisRaw, pos.size, "position.cost");
+    const costRaw = cost.raw;
+    const pnlExact = sumRaw(pos.realisedPnlRaw, pos.unrealisedPnlRaw);
+    const pnl =
+      pnlExact !== null
+        ? { raw: pnlExact, approximate: false }
+        : pickRaw(null, pos.pnl, "position.pnl");
+    const pnlRaw = pnl.raw;
+    const returnBps =
+      pnlRaw !== null && costRaw !== null && costRaw > 0n && !cost.approximate && !pnl.approximate
+        ? ratioBps(pnlRaw, costRaw)
+        : pnlRaw !== null && costRaw !== null && costRaw > 0n
+          ? ratioBps(pnlRaw, costRaw)
+          : null;
+    const returnApprox = cost.approximate || pnl.approximate;
     const chainId = pos.market.onChainMarketId;
     const valEntry = chainId !== null ? treasuryValuation.byMarketId.get(chainId) : undefined;
     const val = valEntry?.valuation;
@@ -317,14 +269,19 @@ export default function PortfolioPage() {
       entry: formatProbability(pos.entryPrice),
       entryValue: pos.entryPrice,
       prob: pos.currentPrice !== null ? Math.round(pos.currentPrice * 100) : null,
-      size: costRaw !== null ? formatUsdcDisplay(costRaw) : "—",
+      size: costRaw !== null ? (cost.approximate ? `≈${formatUsdcDisplay(costRaw)}` : formatUsdcDisplay(costRaw)) : "—",
       costRaw,
       exitValue,
       exitSubLabel,
       cappedWarning,
-      pnl: pnlRaw !== null ? formatSignedUsdc(pnlRaw) : "—",
+      pnl: pnlRaw !== null ? (pnl.approximate ? `≈${formatSignedUsdc(pnlRaw)}` : formatSignedUsdc(pnlRaw)) : "—",
       pnlRaw,
-      pnlPercent: returnBps !== null ? formatBps(returnBps, { signed: true }) : "—",
+      pnlPercent:
+        returnBps !== null
+          ? returnApprox
+            ? `≈${formatBps(returnBps, { signed: true })}`
+            : formatBps(returnBps, { signed: true })
+          : "—",
       pnlColor: (pos.pnl ?? 0) >= 0 ? "text-secondary" : "text-tertiary",
       status: pos.status,
       resolved: pos.status !== "OPEN",
@@ -503,8 +460,8 @@ export default function PortfolioPage() {
               {isSummaryLoading
                 ? "..."
                 : (() => {
-                    const raw = floatUsdcToRaw(summary?.totalUsdc);
-                    return raw !== null ? formatUsdcDisplay(raw) : "—";
+                    const p = pickRaw(summary?.treasury?.navRaw ?? summary?.navRaw, summary?.totalUsdc, "summary.totalUsdc");
+                    return p.raw !== null ? (p.approximate ? `≈${formatUsdcDisplay(p.raw)}` : formatUsdcDisplay(p.raw)) : "—";
                   })()}
             </div>
             <div className="text-[10px] font-bold text-on-surface-variant mt-1">Backend record of the agent&apos;s holdings</div>
@@ -516,8 +473,8 @@ export default function PortfolioPage() {
               {isSummaryLoading
                 ? "..."
                 : (() => {
-                    const raw = floatUsdcToRaw(summary?.dailyPnl);
-                    return raw !== null ? `${formatSignedUsdc(raw)} today (backend record)` : "—";
+                    const p = pickRaw(null, summary?.dailyPnl, "summary.dailyPnl");
+                    return p.raw !== null ? `≈${formatSignedUsdc(p.raw)} today (backend record)` : "—";
                   })()}
             </div>
           </div>
@@ -992,8 +949,8 @@ export default function PortfolioPage() {
             <div className="font-label-caps text-[10px] text-outline mb-1">DEPLOYED (BACKEND RECORD)</div>
             <div className="font-data-mono font-bold text-lg text-secondary">
               {(() => {
-                const raw = floatUsdcToRaw(summary?.deployedCapital ?? 0);
-                return raw !== null ? formatUsdcDisplay(raw) : "—";
+                const p = pickRaw(null, summary?.deployedCapital ?? 0, "summary.deployedCapital");
+                return p.raw !== null ? `≈${formatUsdcDisplay(p.raw)}` : "—";
               })()}
             </div>
           </div>
@@ -1183,7 +1140,7 @@ export default function PortfolioPage() {
 
       {/* Performance Log & Reasoning Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        <TerminalLog />
+        <RecentActivityLog />
 
         {/* AI Reasoning Sidebar (Oracle Insights) */}
         <aside className="flex flex-col gap-6">

@@ -71,5 +71,6 @@ export function RouteFocusManager() {
 
 function cryptoRandomId() {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
+  // fabricated-data-ok: unique live-region key, not data
   return `${Date.now()}-${Math.random()}`;
 }
