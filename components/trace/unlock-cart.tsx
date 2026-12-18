@@ -8,6 +8,7 @@ import { useWalletMeta } from "@/lib/stellar/WalletProvider";
 import { effectiveCaps } from "@/lib/stellar/wallet-capabilities";
 import { X402_ENABLED, useUnlockCart, useX402UnlockDeps } from "@/lib/hooks/useX402";
 import { unlockTrace } from "@/lib/x402/client";
+import { browserJournal } from "@/lib/x402/recovery";
 import {
   planCheckout,
   receiptToJson,
@@ -93,6 +94,8 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
       await openModal();
       return;
     }
+    const journal = browserJournal();
+    if (!journal) return;
     controller.current = new AbortController();
     runWallet.current = address;
     setRunning(true);
@@ -107,6 +110,7 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
             unlockTrace({ onChainTraceId: item.onChainTraceId, wallet: address, evaluate, payAgainIfExpired: true }, deps),
           confirmedTotalRaw: plan.totalRaw,
           decidePriceChange: (item, quotedRaw, newRaw) => new Promise((resolve) => setDecision({ item, quotedRaw, newRaw, resolve })),
+          journal,
         },
         cart.updateItem,
         controller.current.signal,
@@ -202,6 +206,11 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
                 <p className="text-sm text-on-surface">
                   Paid {formatX402Amount(receipt.totalPaidRaw, pricing, true)} for {receipt.lines.filter((l) => l.status === "unlocked").length} of {receipt.lines.length} traces.
                 </p>
+                {receipt.totalReservedRaw > 0n && (
+                  <p className="text-sm text-on-surface">
+                    Pending settlement: {formatX402Amount(receipt.totalReservedRaw, pricing, true)}. These payments were signed and may still complete. Reopen the trace to finish delivery; you will not be charged twice.
+                  </p>
+                )}
                 {receipt.needsSupport && (
                   <p className="text-sm text-error">Some payments went through without a verified unlock. Keep this receipt for support; reopening those traces retries delivery without paying again.</p>
                 )}

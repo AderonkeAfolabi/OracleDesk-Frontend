@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useUserScope } from "@/lib/query/scope";
 import { userKeys, publicKeys } from "@/lib/query/keys";
@@ -15,23 +15,48 @@ import {
   type ListMarketsParams,
 } from "@/lib/api/markets";
 import { nextPageParam } from "@/lib/ui/virtual-math";
+import { useRealtimeStatus } from "@/lib/realtime/RealtimeProvider";
+import { marketPriceStore } from "@/lib/realtime/market-price-store";
+import { marketListRefetchInterval, refreshMarketListHead } from "@/lib/realtime/market-list-sync";
+
+/** True while at least one market currently has a healthy MARKET_PRICE stream. */
+function useAnyHealthyStream(): boolean {
+  const subscribe = (cb: () => void) => {
+    const healthy = new Set<string>();
+    return marketPriceStore.subscribeStall((id, isHealthy) => {
+      if (isHealthy) healthy.add(id);
+      else healthy.delete(id);
+      healthyHint = healthy.size > 0;
+      cb();
+    });
+  };
+  return useSyncExternalStore(subscribe, () => healthyHint, () => false);
+}
+
+let healthyHint = false;
+
 export function useMarkets(params: ListMarketsParams = {}) {
+  const status = useRealtimeStatus();
+  const anyHealthy = useAnyHealthyStream();
   return useQuery({
     queryKey: publicKeys.markets(params),
     queryFn: () => listMarkets(params),
     staleTime: 30_000,
-    refetchInterval: 60_000,
+    refetchInterval: marketListRefetchInterval(status, anyHealthy),
     refetchIntervalInBackground: false,
   });
 }
 
 export function useInfiniteMarkets(params: Omit<ListMarketsParams, "page"> = {}) {
+  const status = useRealtimeStatus();
+  const anyHealthy = useAnyHealthyStream();
   return useInfiniteQuery({
-    queryKey: ["markets", "infinite", params],
+    queryKey: publicKeys.marketsInfinite(params),
     queryFn: ({ pageParam }) => listMarkets({ ...params, page: pageParam, limit: params.limit ?? 50 }),
     initialPageParam: 1,
     getNextPageParam: (lastPage) => nextPageParam(lastPage.meta),
     staleTime: 30_000,
+    refetchInterval: marketListRefetchInterval(status, anyHealthy),
     refetchIntervalInBackground: false,
   });
 }
@@ -73,7 +98,7 @@ export function useMarketGenerationStatus(address: string | null | undefined, jo
     if (!data || !address) return;
     saveJob(address, toJobPatch(data, dataUpdatedAt));
     if (data.status === "COMPLETED" && lastStatus.current !== "COMPLETED") {
-      queryClient.invalidateQueries({ queryKey: ["markets"] });
+      void refreshMarketListHead(queryClient);
       queryClient.invalidateQueries({ queryKey: ["platform-stats"] });
     }
     lastStatus.current = data.status;

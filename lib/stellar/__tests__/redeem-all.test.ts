@@ -12,8 +12,10 @@ import {
   marketLedgerKey,
   positionLedgerKey,
   REDEEM_ALL_STORAGE_KEY,
+  redeemAllKey,
   saveRedeemAllResume,
   type ItemState,
+  type RedeemScope,
 } from "../redeem-all";
 
 interface FakeEntry {
@@ -117,6 +119,13 @@ describe("redeem-all session resume", () => {
     },
   };
 
+  const holder = () => Keypair.random().publicKey();
+  const scopeFor = (h: string, marketCore = "C1"): RedeemScope => ({
+    networkPassphrase: "Test SDF Network ; September 2015",
+    marketCore,
+    holder: h,
+  });
+
   beforeEach(() => {
     data.clear();
     vi.stubGlobal("sessionStorage", storage);
@@ -124,21 +133,53 @@ describe("redeem-all session resume", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it("stores and restores progress per connected wallet, including bigint payouts", () => {
-    const holder = Keypair.random().publicKey();
+  it("stores and restores progress scoped by network and market-core, including bigint payouts", () => {
+    const h = holder();
+    const scope = scopeFor(h);
     const states: Record<string, ItemState> = {
       "7": { s: "redeemed", payout: 1_250_000n, hash: "abc123" },
       "8": { s: "failed", error: "RPC unavailable" },
     };
-    saveRedeemAllResume({ holder, ids: Object.keys(states), states });
-    expect(loadRedeemAllResume(holder)).toEqual({ holder, ids: ["7", "8"], states });
-    expect(loadRedeemAllResume(Keypair.random().publicKey())).toBeNull();
-    expect(data.has(`${REDEEM_ALL_STORAGE_KEY}${holder}`)).toBe(true);
+    saveRedeemAllResume({ ...scope, v: 2, ids: Object.keys(states), states });
+    expect(loadRedeemAllResume(scope)).toEqual({ status: "ok", resume: { ...scope, v: 2, ids: ["7", "8"], states } });
+    expect(data.has(redeemAllKey(scope))).toBe(true);
+    // A different market-core (redeploy) must not see the old record.
+    expect(loadRedeemAllResume(scopeFor(h, "C2"))).toEqual({ status: "none" });
+  });
+
+  it("rejects a tampered scope inside the record as mismatch", () => {
+    const h = holder();
+    const scope = scopeFor(h);
+    const states: Record<string, ItemState> = { "7": { s: "queued" } };
+    saveRedeemAllResume({ ...scope, v: 2, ids: ["7"], states });
+    data.set(
+      redeemAllKey(scope),
+      JSON.stringify({ ...scope, v: 2, marketCore: "OTHER", ids: ["7"], states }),
+    );
+    const loaded = loadRedeemAllResume(scope);
+    expect(loaded.status).toBe("mismatch");
+  });
+
+  it("migrates legacy unscoped records to notices and deletes the key", () => {
+    const h = holder();
+    const legacyStates = {
+      "7": { s: "redeemed", payout: 1n, hash: "aa" },
+      "8": { s: "failed", error: "RPC unavailable" },
+      "9": { s: "submitting", hash: "bb".repeat(32) },
+    };
+    data.set(`${REDEEM_ALL_STORAGE_KEY}${h}`, JSON.stringify({ holder: h, ids: ["7", "8", "9"], states: legacyStates }));
+    const loaded = loadRedeemAllResume(scopeFor(h));
+    expect(loaded.status).toBe("legacy");
+    if (loaded.status === "legacy") {
+      expect(loaded.notices.map((n) => n.id)).toEqual(["8", "9"]);
+      expect(loaded.notices[1].hash).toBe("bb".repeat(32));
+    }
+    expect(data.has(`${REDEEM_ALL_STORAGE_KEY}${h}`)).toBe(false);
   });
 
   it("surfaces malformed saved progress instead of silently treating it as empty", () => {
-    const holder = Keypair.random().publicKey();
-    data.set(`${REDEEM_ALL_STORAGE_KEY}${holder}`, "{");
-    expect(() => loadRedeemAllResume(holder)).toThrow("Could not restore redemption progress");
+    const h = holder();
+    data.set(redeemAllKey(scopeFor(h)), "{");
+    expect(() => loadRedeemAllResume(scopeFor(h))).toThrow("Could not restore redemption progress");
   });
 });

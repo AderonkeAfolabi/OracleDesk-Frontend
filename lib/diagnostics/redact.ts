@@ -64,7 +64,7 @@ export const REDACTION_RULES: readonly RedactionRule[] = [
   // C-addresses (contracts) are public and kept whole: no rule.
 ];
 
-const SENSITIVE_KEY = /^(authorization|token|jwt|access_?token|secret|password|seed|signedTxXdr|xdr)$/i;
+const SENSITIVE_KEY = /^(authorization|token|jwt|access_?token|secret|password|seed|signedTxXdr|xdr|session_?id|csrf(_?token)?|paymentHeader|cookie)$/i;
 
 function redactString(s: string): string {
   return REDACTION_RULES.reduce((acc, rule) => acc.replace(rule.pattern, (m) => rule.replace(m)), s);

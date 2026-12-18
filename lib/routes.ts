@@ -110,6 +110,8 @@ export const ROUTE_CONTRACTS = {
   "/notifications": [] as const,
   "/settings": [] as const,
   "/stats": [] as const,
+  "/leaderboard": ["window", "metric", "category", "page", "includeIncomplete"] as const,
+  "/leaderboard/wallet": ["address"] as const,
   "/privacy": [] as const,
   "/offline": [] as const,
   "/admin": [] as const,
@@ -233,6 +235,16 @@ export const routes = {
   notifications: (): Route => "/notifications" as Route,
   settings: (): Route => "/settings" as Route,
   stats: (): Route => "/stats" as Route,
+  leaderboard: (params: LeaderboardParams = {}): Route =>
+    withQuery("/leaderboard", {
+      window: params.window,
+      metric: params.metric,
+      category: params.category,
+      page: params.page,
+      includeIncomplete: params.includeIncomplete,
+    }),
+  walletStats: (address: string): Route =>
+    withQuery("/leaderboard/wallet", { address }),
   glossary: (): Route => "/help/glossary" as Route,
   privacy: (): Route => "/privacy" as Route,
   offline: (): Route => "/offline" as Route,
@@ -248,6 +260,27 @@ export const routes = {
 } as const;
 
 // ── Receiving-side Query-Parameter Parsers ──────────────────────────────────
+
+export interface LeaderboardParams {
+  window?: "7d" | "30d" | "all";
+  metric?: "pnl" | "volume" | "roi";
+  category?: string;
+  page?: number;
+  includeIncomplete?: boolean;
+}
+
+export interface ParsedStatsAddress {
+  address: string | null;
+}
+
+/** G or C StrKey only; muxed M-addresses are rejected because the backend rejects them. */
+export function parseStatsAddress(sp: SearchParamsLike): ParseResult<ParsedStatsAddress> {
+  const raw = sp.get("address")?.trim() ?? "";
+  if (!raw) return { ok: true, address: null };
+  const valid = /^[GC][A-Z2-7]{55}$/.test(raw);
+  if (!valid) return { ok: false, invalid: ["address"] };
+  return { ok: true, address: raw };
+}
 
 export interface ParsedQuickViewParams {
   marketId: BackendMarketId | null;

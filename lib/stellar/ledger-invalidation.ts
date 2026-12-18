@@ -16,6 +16,8 @@ export interface InvalidatorOptions {
   registryId?: string;
   priceStore?: MarketPriceStore;
   onDecodedEvents?: (events: DecodedEvent[], currentLedger: number, gapTriggered: boolean) => void;
+  /** Called when the market list shape changes (new market, resolution, gap). */
+  onMarketListChanged?: () => void;
 }
 
 export interface InvalidationSummary {
@@ -160,7 +162,6 @@ export class LedgerInvalidator {
   broadInvalidate(): (readonly unknown[])[] {
     const keys: (readonly unknown[])[] = [
       ["stellar"],
-      ["markets"],
       ["positions"],
       ["portfolio"],
       ["traces"],
@@ -168,7 +169,8 @@ export class LedgerInvalidator {
     for (const key of keys) {
       this.opts.queryClient.invalidateQueries({ queryKey: key });
     }
-    return keys;
+    this.opts.onMarketListChanged?.();
+    return [...keys, ["markets"] as const];
   }
 
   invalidateForEvents(
@@ -224,14 +226,14 @@ export class LedgerInvalidator {
                 recordKey(["stellar", "market", id]);
                 recordKey(["market", id]);
               }
-              recordKey(["markets"]);
+              // Trades no longer invalidate whole market lists (#430).
               recordKey(["stellar", "markets"]);
               break;
             }
             case "MarketCreated": {
-              recordKey(["markets"]);
               recordKey(["stellar", "markets"]);
               recordKey(["stellar", "marketCount"]);
+              this.opts.onMarketListChanged?.();
               break;
             }
             case "MarketResolved": {
@@ -239,10 +241,10 @@ export class LedgerInvalidator {
               recordKey(["onChainMarket", id]);
               recordKey(["stellar", "market", id]);
               recordKey(["market", id]);
-              recordKey(["markets"]);
               recordKey(["positions"]);
               recordKey(["portfolio"]);
               recordKey(["stellar", "myPositions"]);
+              this.opts.onMarketListChanged?.();
               break;
             }
             case "Redeemed": {
@@ -259,17 +261,17 @@ export class LedgerInvalidator {
           // Fallback parsing for raw topics if spec parse was unavailable
           const topicStrings = this.extractTopicStrings(event.topic);
           if (topicStrings.some((t) => /trade/i.test(t))) {
-            recordKey(["markets"]);
+            // Trades do not invalidate market lists (#430).
             recordKey(["stellar", "markets"]);
           }
           if (topicStrings.some((t) => /market_created/i.test(t))) {
-            recordKey(["markets"]);
             recordKey(["stellar", "markets"]);
+            this.opts.onMarketListChanged?.();
           }
           if (topicStrings.some((t) => /market_resolved/i.test(t))) {
-            recordKey(["markets"]);
             recordKey(["positions"]);
             recordKey(["portfolio"]);
+            this.opts.onMarketListChanged?.();
           }
         }
       } else if (contractId === (this.opts.registryId ?? CONTRACTS.reasoningRegistry)) {

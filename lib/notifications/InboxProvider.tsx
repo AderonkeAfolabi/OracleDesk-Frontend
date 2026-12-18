@@ -16,7 +16,17 @@ import { ledgerClock } from "@/lib/stellar/ledger-clock";
 import { estimateTtl } from "@/lib/stellar/ttl";
 import { loadSettingsFrom, settingsStorageKey } from "@/lib/settings/settings";
 import { positionLedgerKey, marketLedgerKey } from "@/lib/stellar/ledger-entries";
-import { openInbox, type Inbox, type InboxItem } from "./store";
+import { openInbox, type Inbox, type InboxItem, DEFAULT_RETENTION } from "./store";
+
+/** Throttled retention: at most once per 60 s, plus on hide. */
+const RETAIN_INTERVAL_MS = 60_000;
+let lastRetainAt = 0;
+async function scheduleRetain(inbox: Inbox): Promise<void> {
+  const now = Date.now();
+  if (now - lastRetainAt < RETAIN_INTERVAL_MS) return;
+  lastRetainAt = now;
+  await inbox.retain(DEFAULT_RETENTION);
+}
 
 interface InboxView {
   items: readonly InboxItem[]; unread: number; status: "disconnected" | "loading" | "saved" | "memory";
@@ -69,7 +79,14 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
       await refresh(inbox);
       return inbox;
     });
-    const visibility = () => { if (!document.hidden) void enqueue(refresh); };
+    const visibility = () => {
+      if (document.hidden) {
+        lastRetainAt = 0;
+        void enqueue(async inbox => { await scheduleRetain(inbox); });
+      } else {
+        void enqueue(refresh);
+      }
+    };
     document.addEventListener("visibilitychange", visibility);
     return () => { cancelled = true; active.current = false; store.current?.close(); store.current = null; document.removeEventListener("visibilitychange", visibility); };
   }, [owner, enqueue, refresh]);
@@ -88,7 +105,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
     }
     if (batch.length > 10 || batch.resumed) setView(v => ({ ...v, burst: { count: batch.length + batch.overflow, overflow: batch.overflow } }));
     if (items.length) void enqueue(async inbox => {
-      await inbox.put(items); await inbox.prune(500);
+      await inbox.put(items); await scheduleRetain(inbox);
       await inbox.setMeta("knownMarkets", JSON.stringify([...known.current]));
       await refresh(inbox);
     });
@@ -101,7 +118,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
       if (item) {
         void enqueue(async inbox => {
           await inbox.put([item]);
-          await inbox.prune(500);
+          await scheduleRetain(inbox);
           await refresh(inbox);
         });
       }
@@ -114,7 +131,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
       const items = own.flatMap(tx => { const item = classifyTracked(tx, owner); return item ? [item] : []; });
       await inbox.put(items);
       await inbox.remove(own.filter(tx => tx.state !== "pending").map(tx => `tx-pending:${tx.hash}`));
-      await inbox.prune(500); await refresh(inbox);
+      await scheduleRetain(inbox); await refresh(inbox);
     });
   });
   useEffect(() => { recordTransactions(); }, [tracker.list]);
@@ -237,3 +254,4 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
   }), [view, enqueue, refresh]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
+

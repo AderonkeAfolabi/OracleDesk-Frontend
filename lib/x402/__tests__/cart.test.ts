@@ -36,6 +36,7 @@ async function setup(prices: Record<string, string>, opts: { decide?: PriceChang
     confirmedTotalRaw: planCheckout(items, { remainingTodayRaw: null, dailyPassPriceRaw: null }).totalRaw,
     decidePriceChange: decide,
     policy: opts.policy,
+    journal: env.deps.journal,
   };
   return { ...env, items, checkout, decide };
 }
