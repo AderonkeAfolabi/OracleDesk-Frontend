@@ -43,6 +43,7 @@ export interface JournalEntry {
   createdAt: number;
   updatedAt: number;
   settlementTxHash?: string;
+  settlementEvidence?: "header" | "header-unverified" | "absent" | "malformed" | "failed";
   /** On-chain trace hash the delivered content was checked against. Content itself is never stored. */
   contentHash?: string;
 }
