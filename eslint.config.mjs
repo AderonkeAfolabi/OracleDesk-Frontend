@@ -4,6 +4,7 @@ import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 import noAriaInvalidWithoutDescribedbyRule from "./eslint-rules/no-aria-invalid-without-describedby.mjs";
 import noFabricatedDataRule from "./eslint-rules/no-fabricated-data.mjs";
+import requireSafeTextRule from "./eslint-rules/require-safe-text.mjs";
 // React Compiler lint plugin (issue #152). Install with:
 //   npm install --save-dev eslint-plugin-react-compiler
 // When the package is not present the import resolves to null and the rules
@@ -216,9 +217,15 @@ const eslintConfig = defineConfig([
           "no-fabricated-data": noFabricatedDataRule,
         },
       },
+      "safe-text": {
+        rules: {
+          "require-safe-text": requireSafeTextRule,
+        },
+      },
     },
     rules: {
       "no-fabricated/no-fabricated-data": "error",
+      "safe-text/require-safe-text": "error",
     },
   },
   {

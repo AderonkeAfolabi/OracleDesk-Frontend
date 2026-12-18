@@ -7,6 +7,7 @@ import { useSubmitQueueState } from "@/lib/stellar/submit-queue";
 import { useFormErrors, ErrorSummary, FieldError, FormStatus } from "@/components/ui/form-errors";
 import { mapErrorToField } from "@/lib/forms/error-map";
 import { Term } from "@/components/ui/term";
+import { SafeText } from "@/components/safe-text";
 
 
 import React, { useState, useRef, useEffect, useCallback, Suspense } from "react";
@@ -474,7 +475,7 @@ function CopyTradeContent() {
                 </span>
                 <p className="font-body-md text-body-md text-on-primary-fixed-variant leading-relaxed">
                   {trace?.market?.question ? (
-                    <>Agent analysis for <span className="font-bold">{trace.market.question}</span>.</>
+                    <>Agent analysis for <SafeText text={trace.market.question} className="font-bold" />.</>
                   ) : traceError ? (
                     <>{traceError}</>
                   ) : traceId ? (
