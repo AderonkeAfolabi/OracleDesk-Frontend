@@ -672,3 +672,9 @@ Auto-updating regions (home ticker, trade tape) can be paused with a button, and
 Pages are fetched automatically only while fewer than 20 items match, and at most 5 pages per filter change or "Load more" press (`lib/hooks/useFilteredTraceFeed.ts`). The header and the live summary report matched against loaded counts. Saved views are per wallet in `localStorage` (`oracledesk:trace-views:v1:<wallet>`, `lib/traces/saved-views.ts`).
 
 Not yet implemented: filters on the agent address and publish time, which need registry facts from the chain, and time-budgeted auto-fetch.
+
+### x402 Deployment CORS Headers
+
+Cross-origin x402 services must send:
+- `Access-Control-Allow-Origin`
+- `Access-Control-Expose-Headers: PAYMENT-RESPONSE, PAYMENT-REQUIRED`

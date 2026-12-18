@@ -9,6 +9,7 @@ import {
   JournalUnavailableError,
   checkSettlement,
   inspectPaymentHeader,
+  validateSignedPaymentHeader,
   withTraceLock,
   type JournalEntry,
   type PaymentJournal,
@@ -64,8 +65,10 @@ export type RequirementsResult =
   | { status: "free"; body: TraceResponse }
   | { status: "payment-required"; paymentRequired: PaymentRequired; accepts: PaymentRequirements[] };
 
+export type SettlementHeaderState = "ok" | "absent" | "malformed" | "failed";
+
 export type Delivery =
-  | { kind: "delivered"; trace: TraceResponse; settlement: SettleResponse | null }
+  | { kind: "delivered"; trace: TraceResponse; settlement: SettleResponse | null; settlementHeader: SettlementHeaderState }
   /** 402 to a request that carried a payment: the payload was not accepted. */
   | { kind: "rejected"; reason: string }
   | { kind: "server-error"; httpStatus: number; reason: string }
@@ -193,12 +196,17 @@ export async function deliverWithPayment(onChainTraceId: string, paymentHeader: 
     const trace = parseTraceResponse(body);
     if (!trace) return { kind: "server-error", httpStatus: response.status, reason: "The x402 service returned an unexpected body." };
     let settlement: SettleResponse | null = null;
-    try {
-      settlement = parser.getPaymentSettleResponse(header);
-    } catch {
-      // Cross-origin reads need Access-Control-Expose-Headers: PAYMENT-RESPONSE.
+    let settlementHeader: SettlementHeaderState = "absent";
+    const rawSettleHeader = header.getHeader("PAYMENT-RESPONSE");
+    if (rawSettleHeader !== null) {
+      try {
+        settlement = parser.getPaymentSettleResponse(header);
+        settlementHeader = settlement?.success === false ? "failed" : "ok";
+      } catch {
+        settlementHeader = "malformed";
+      }
     }
-    return { kind: "delivered", trace, settlement };
+    return { kind: "delivered", trace, settlement, settlementHeader };
   }
   if (response.status === 402) {
     let reason = errorText(body, 402);
@@ -413,6 +421,7 @@ export async function unlockTrace(opts: UnlockOptions, deps: UnlockDeps): Promis
 
     opts.signal?.throwIfAborted();
     const paymentHeader = await deps.sign(first.paymentRequired, requirement);
+    const verifiedAuth = validateSignedPaymentHeader(paymentHeader, requirement, opts.wallet);
     const now = Date.now();
     const entry: JournalEntry = {
       id: crypto.randomUUID(),
@@ -424,6 +433,7 @@ export async function unlockTrace(opts: UnlockOptions, deps: UnlockDeps): Promis
       amountRaw: requirement.amount,
       paymentHeader,
       ...inspectPaymentHeader(paymentHeader, opts.wallet),
+      ...verifiedAuth,
       state: "signed",
       attempts: 0,
       createdAt: now,
