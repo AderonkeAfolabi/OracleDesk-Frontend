@@ -10,9 +10,23 @@ import { read } from "@/lib/stellar/typed-call";
 import { decodeEvent, eventTopicFilter, fetchEventRange, type ChainEvent } from "@/lib/stellar/events";
 import type { Position } from "@/lib/stellar/generated/market-core";
 import type { Stamped } from "@/lib/stellar/optimistic";
-import { useRealtimeBatch } from "@/lib/realtime/RealtimeProvider";
-import { classifyTrade, classifyTrace, classifyResolved, classifyRedeemed, classifyTracked } from "./classify";
-import { openInbox, type Inbox, type InboxItem } from "./store";
+import { usePrivateRealtimeEvents, useRealtimeBatch } from "@/lib/realtime/RealtimeProvider";
+import { classifyTrade, classifyTrace, classifyResolved, classifyRedeemed, classifyTracked, classifyDeadline, classifyStorageExpiring, classifyPositionExited } from "./classify";
+import { ledgerClock } from "@/lib/stellar/ledger-clock";
+import { estimateTtl } from "@/lib/stellar/ttl";
+import { loadSettingsFrom, settingsStorageKey } from "@/lib/settings/settings";
+import { positionLedgerKey, marketLedgerKey } from "@/lib/stellar/ledger-entries";
+import { openInbox, type Inbox, type InboxItem, DEFAULT_RETENTION } from "./store";
+
+/** Throttled retention: at most once per 60 s, plus on hide. */
+const RETAIN_INTERVAL_MS = 60_000;
+let lastRetainAt = 0;
+async function scheduleRetain(inbox: Inbox): Promise<void> {
+  const now = Date.now();
+  if (now - lastRetainAt < RETAIN_INTERVAL_MS) return;
+  lastRetainAt = now;
+  await inbox.retain(DEFAULT_RETENTION);
+}
 
 interface InboxView {
   items: readonly InboxItem[]; unread: number; status: "disconnected" | "loading" | "saved" | "memory";
@@ -35,6 +49,8 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
   const store = useRef<Inbox | null>(null);
   const ready = useRef<Promise<Inbox> | null>(null);
   const held = useRef(new Set<string>());
+  /** Last positions read by the poll; fallback when a fresh read fails. */
+  const lastPositions = useRef(new Map<string, Position>());
   const known = useRef(new Set<string>());
   const active = useRef(false);
   const operations = useRef(Promise.resolve());
@@ -65,7 +81,14 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
       await refresh(inbox);
       return inbox;
     });
-    const visibility = () => { if (!document.hidden) void enqueue(refresh); };
+    const visibility = () => {
+      if (document.hidden) {
+        lastRetainAt = 0;
+        void enqueue(async inbox => { await scheduleRetain(inbox); });
+      } else {
+        void enqueue(refresh);
+      }
+    };
     document.addEventListener("visibilitychange", visibility);
     return () => { cancelled = true; active.current = false; store.current?.close(); store.current = null; document.removeEventListener("visibilitychange", visibility); };
   }, [owner, enqueue, refresh]);
@@ -84,10 +107,43 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
     }
     if (batch.length > 10 || batch.resumed) setView(v => ({ ...v, burst: { count: batch.length + batch.overflow, overflow: batch.overflow } }));
     if (items.length) void enqueue(async inbox => {
-      await inbox.put(items); await inbox.prune(500);
+      await inbox.put(items); await scheduleRetain(inbox);
       await inbox.setMeta("knownMarkets", JSON.stringify([...known.current]));
       await refresh(inbox);
     });
+  });
+
+  usePrivateRealtimeEvents((event, eventOwner) => {
+    if (eventOwner !== owner) return;
+    if (event.type === "PASS_EXPIRING") {
+      const item = classifyPassExpiring(event.payload, owner, event.receivedAt);
+      if (item) {
+        void enqueue(async inbox => {
+          await inbox.put([item]);
+          await scheduleRetain(inbox);
+          await refresh(inbox);
+        });
+      }
+    } else if (event.type === "POSITION_EXIT_VERIFIED") {
+      const exit = event.payload;
+      void (async () => {
+        // Holdings are checked now, at classification time, not when the hint was sent.
+        const holdings = new Map<string, Position>();
+        try {
+          holdings.set(exit.onChainMarketId, read(await marketCore().get_position({ market_id: BigInt(exit.onChainMarketId), holder: owner })));
+        } catch {
+          const cached = lastPositions.current.get(exit.onChainMarketId);
+          if (cached) holdings.set(exit.onChainMarketId, cached);
+        }
+        const item = classifyPositionExited(exit, owner, holdings, event.receivedAt);
+        if (!item || !active.current) return;
+        await enqueue(async inbox => {
+          await inbox.put([item]);
+          await scheduleRetain(inbox);
+          await refresh(inbox);
+        });
+      })();
+    }
   });
 
   const recordTransactions = useEffectEvent(() => {
@@ -96,7 +152,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
       const items = own.flatMap(tx => { const item = classifyTracked(tx, owner); return item ? [item] : []; });
       await inbox.put(items);
       await inbox.remove(own.filter(tx => tx.state !== "pending").map(tx => `tx-pending:${tx.hash}`));
-      await inbox.prune(500); await refresh(inbox);
+      await scheduleRetain(inbox); await refresh(inbox);
     });
   });
   useEffect(() => { recordTransactions(); }, [tracker.list]);
@@ -124,6 +180,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
           if (cancelled || document.hidden) return;
           const position = read(await marketCore().get_position({ market_id: BigInt(id), holder: owner }));
           positions.set(id, position);
+          lastPositions.current.set(id, position);
           if (position.yes + position.no > 0n) {
             held.current.add(id);
             const marketTx = await marketCore().get_market({ market_id: BigInt(id) });
@@ -133,6 +190,54 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
               const item = classifyResolved({ id: `status:${id}`, name: "MarketResolved", ledger: marketTx.simulation!.latestLedger,
                 closedAt: new Date().toISOString(), txHash: "", data: { market_id: BigInt(id), outcome: market.status.tag === "Void" ? undefined : market.status.values[0] } }, owner, position);
               if (item) synthetic.push(item);
+            } else if (market.status.tag === "Open") {
+              const nowSec = ledgerClock.now() ?? ledgerClock.estimateNow().time;
+              const unc = BigInt(Math.ceil(ledgerClock.uncertainty()));
+              const dlItem = classifyDeadline(id, BigInt(market.close_time), BigInt(Math.floor(nowSec)), owner, position, unc);
+              if (dlItem) synthetic.push(dlItem);
+            }
+
+            // TTL expiry warning check
+            const settings = loadSettingsFrom(settingsStorageKey(owner));
+            const thresholds = settings.ttlThresholdsDays ?? [30, 7];
+            const latestLedger = marketTx.simulation?.latestLedger ?? health.latestLedger;
+            const posEntry = await server.getLedgerEntries(positionLedgerKey(BigInt(id), owner)).catch(() => null);
+            const mktEntry = await server.getLedgerEntries(marketLedgerKey(BigInt(id))).catch(() => null);
+            const posLive = posEntry?.entries?.[0]?.liveUntilLedgerSeq ?? null;
+            const mktLive = mktEntry?.entries?.[0]?.liveUntilLedgerSeq ?? null;
+            const posEst = estimateTtl({
+              key: positionLedgerKey(BigInt(id), owner),
+              kind: "position",
+              marketId: BigInt(id),
+              liveUntil: posLive,
+              latestLedger,
+            });
+            const mktEst = estimateTtl({
+              key: marketLedgerKey(BigInt(id)),
+              kind: "market",
+              marketId: BigInt(id),
+              liveUntil: mktLive,
+              latestLedger,
+            });
+            const posDays = posEst.etaSeconds / 86400;
+            const mktDays = mktEst.etaSeconds / 86400;
+            const soonerKind = posDays <= mktDays ? "position" : "market";
+            const soonerDays = Math.min(posDays, mktDays);
+            if (soonerDays > 0) {
+              for (const thresh of thresholds) {
+                if (soonerDays <= thresh) {
+                  synthetic.push(
+                    classifyStorageExpiring(
+                      id,
+                      soonerKind,
+                      Math.max(1, Math.round(soonerDays)),
+                      thresh,
+                      owner,
+                      latestLedger,
+                    ),
+                  );
+                }
+              }
             }
           } else held.current.delete(id);
         }
@@ -171,3 +276,4 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
   }), [view, enqueue, refresh]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
+

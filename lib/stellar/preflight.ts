@@ -1,8 +1,10 @@
-import type { Market, Position } from "./generated/market-core";
+import type { BandState, BreakerConfig, Market, Position } from "./generated/market-core";
 import { Errors } from "./generated/market-core";
 import { calcBuy, calcSell, MAX_SETS } from "./generated/fpmm";
-import { FRIENDLY } from "./errors";
+import { messageFor } from "@/lib/errors/messages";
 import type { OutcomeTag } from "./clients";
+import { checkBreakers } from "./breaker";
+import type { RedemptionWindow } from "./redemption-window";
 
 export type PreflightCode =
   | "Paused"
@@ -15,7 +17,11 @@ export type PreflightCode =
   | "MarketTooLarge"
   | "InsufficientShares"
   | "NothingToRedeem"
-  | "InsufficientBalance";
+  | "RedemptionClosed"
+  | "RedemptionClosing"
+  | "InsufficientBalance"
+  | "PriceImpactTooHigh"
+  | "PriceBandExceeded";
 
 export interface PreflightFailure {
   code: PreflightCode;
@@ -38,6 +44,10 @@ export interface PreflightInput {
   position?: Position;
   positionIsStale?: boolean;
   usdcBalance?: bigint;
+  breaker?: BreakerConfig | null;
+  band?: BandState | null;
+  window?: RedemptionWindow;
+  allowFinalizableRace?: boolean;
 }
 
 const ERROR_NUMBERS = new Map(
@@ -45,9 +55,16 @@ const ERROR_NUMBERS = new Map(
 );
 
 function failure(code: PreflightCode): PreflightFailure {
+  const message = code === "InsufficientBalance"
+    ? messageFor("kind.insufficient-balance")
+    : code === "RedemptionClosed"
+      ? "Redemption closed. Unredeemed shares were swept."
+      : code === "RedemptionClosing"
+        ? "The redemption window has ended. Anyone can now close this market. Redeem immediately."
+        : messageFor(`contract.marketCore.${code}`);
   return {
     code,
-    message: FRIENDLY[code] ?? `The contract would reject this (${code}).`,
+    message,
     ...(ERROR_NUMBERS.has(code) ? { contractErrorNumber: ERROR_NUMBERS.get(code) } : {}),
   };
 }
@@ -105,6 +122,19 @@ export function preflightBuy(input: PreflightInput, outcome: OutcomeTag, collate
         if (input.marketIsStale && difference === 1n) missing.push("fresh market size");
         else failures.push(failure("MarketTooLarge"));
       }
+
+      const verdict = checkBreakers(
+        {
+          reserveYes: input.market.reserve_yes,
+          reserveNo: input.market.reserve_no,
+          feeBps: BigInt(input.market.fee_bps),
+        },
+        input.breaker,
+        input.band,
+        outcome,
+        { kind: "buy", collateralIn },
+      );
+      if (!verdict.ok) failures.push(failure(verdict.code));
     }
   } else if (!input.marketIsStale) {
     missing.push("market reserves");
@@ -131,6 +161,18 @@ export function preflightSell(
         : [input.market.reserve_no, input.market.reserve_yes];
     try {
       calcSell(rSold, rOther, collateralOut, BigInt(input.market.fee_bps));
+      const verdict = checkBreakers(
+        {
+          reserveYes: input.market.reserve_yes,
+          reserveNo: input.market.reserve_no,
+          feeBps: BigInt(input.market.fee_bps),
+        },
+        input.breaker,
+        input.band,
+        outcome,
+        { kind: "sell", collateralOut },
+      );
+      if (!verdict.ok) failures.push(failure(verdict.code));
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       if (message.includes("insufficient liquidity")) failures.push(failure("InsufficientLiquidity"));
@@ -155,6 +197,10 @@ export function preflightRedeem(input: PreflightInput): Preflight {
   else if (input.marketIsStale) missing.push("fresh market");
   else if (!input.market) missing.push("market");
   else if (input.market.status.tag === "Open") failures.push(failure("NotFinal"));
+
+  if (input.window?.phase === "closed") failures.push(failure("RedemptionClosed"));
+  else if (input.window?.phase === "finalizable" && !input.allowFinalizableRace) failures.push(failure("RedemptionClosing"));
+  else if (input.window?.phase === "unknown") missing.push("ledger time");
 
   if (input.position === undefined) missing.push("position");
   else if (input.position.yes === 0n && input.position.no === 0n) {

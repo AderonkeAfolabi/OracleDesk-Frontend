@@ -1,5 +1,6 @@
-import { xdr, type rpc } from "@stellar/stellar-sdk";
+import { scValToNative, xdr, type rpc } from "@stellar/stellar-sdk";
 import { marketCore, rpcServer, type OutcomeTag } from "./clients";
+import { withRpcPriority } from "./rpc-scheduler";
 import { CONTRACTS, RPC_URL } from "./config";
 import { priceYesBps } from "./generated/fpmm";
 
@@ -32,7 +33,8 @@ export type MarketCoreEvent =
   | { kind: "MarketCreated"; marketId: bigint; creator: string; closeTime: bigint; seedAmount: bigint; initialYesBps: number }
   | { kind: "Trade"; marketId: bigint; trader: string; outcome: OutcomeTag; isBuy: boolean; collateral: bigint; shares: bigint; fee: bigint; reserveYes: bigint; reserveNo: bigint }
   | { kind: "MarketResolved"; marketId: bigint; outcome: "Yes" | "No" | null }
-  | { kind: "Redeemed"; marketId: bigint; holder: string; payout: bigint };
+  | { kind: "Redeemed"; marketId: bigint; holder: string; payout: bigint }
+  | { kind: "FeesSwept"; marketId: bigint; recipient: string | null; amount: bigint };
 
 export interface EventMeta { id: string; ledger: number; ledgerClosedAt: string; txHash: string }
 export type DecodedEvent = MarketCoreEvent & { meta: EventMeta };
@@ -40,15 +42,33 @@ export type DecodedEvent = MarketCoreEvent & { meta: EventMeta };
 const isBig = (v: unknown): v is bigint => typeof v === "bigint";
 const outcomeOf = (v: unknown): "Yes" | "No" | null | undefined => {
   const tag = (v as { tag?: unknown } | null | undefined)?.tag;
-  return tag === "Yes" || tag === "No" ? tag : v === null || v === undefined ? null : undefined;
+  if (tag === "Yes" || tag === "No") return tag;
+  if (Array.isArray(v) && (v[0] === "Yes" || v[0] === "No")) return v[0];
+  return v === null || v === undefined ? null : undefined;
 };
+
+function decodeFeesSweptCompat(event: rpc.Api.EventResponse, meta: EventMeta): DecodedEvent | null {
+  const topic = event.topic;
+  if (topic.length < 2 || topic[0].switch().name !== "scvSymbol" || topic[0].sym().toString() !== "fees_swept") return null;
+  const marketId = scValToNative(topic[1]);
+  const body = scValToNative(event.value);
+  if (!isBig(marketId) || !body || typeof body !== "object" || Array.isArray(body)) return null;
+  const data = body as Record<string, unknown>;
+  if (!isBig(data.amount)) return null;
+  const recipient = data.recipient === undefined ? null : data.recipient;
+  if (recipient !== null && typeof recipient !== "string") return null;
+  return { kind: "FeesSwept", marketId, recipient, amount: data.amount, meta };
+}
 
 /** Decode one contract event into a typed market-core event, or null for
  * unknown names, wrong contract ids or malformed payloads. */
 export function decodeMarketCoreEvent(event: rpc.Api.EventResponse): DecodedEvent | null {
+  if (event.type !== "contract" || event.contractId?.contractId() !== CONTRACTS.marketCore || !event.inSuccessfulContractCall) return null;
+  const meta: EventMeta = { id: event.id, ledger: event.ledger, ledgerClosedAt: event.ledgerClosedAt, txHash: event.txHash };
+  const compatFees = decodeFeesSweptCompat(event, meta);
+  if (compatFees) return compatFees;
   const decoded = decodeEvent(event);
   if (!decoded) return null;
-  const meta: EventMeta = { id: decoded.id, ledger: decoded.ledger, ledgerClosedAt: decoded.closedAt, txHash: decoded.txHash };
   const d = decoded.data;
   switch (decoded.name) {
     case "MarketCreated":
@@ -70,6 +90,9 @@ export function decodeMarketCoreEvent(event: rpc.Api.EventResponse): DecodedEven
     case "Redeemed":
       if (!isBig(d.market_id) || typeof d.holder !== "string" || !isBig(d.payout)) return null;
       return { kind: "Redeemed", marketId: d.market_id, holder: d.holder, payout: d.payout, meta };
+    case "FeesSwept":
+      if (!isBig(d.market_id) || typeof d.recipient !== "string" || !isBig(d.amount)) return null;
+      return { kind: "FeesSwept", marketId: d.market_id, recipient: d.recipient, amount: d.amount, meta };
     default:
       return null;
   }
@@ -123,7 +146,9 @@ export async function fetchEventRange(server: EventServer, topics: string[][], s
   const limit = 1000;
   while (true) {
     signal?.throwIfAborted();
-    const page = await server.getEvents(cursor ? { filters, cursor, limit } : { filters, startLedger: start, endLedger: end, limit });
+    const page = await withRpcPriority({ priority: "background", tag: "events" }, () =>
+      server.getEvents(cursor ? { filters, cursor, limit } : { filters, startLedger: start, endLedger: end, limit }),
+    );
     signal?.throwIfAborted();
     events.push(...page.events.filter(event => event.ledger >= start && event.ledger < end));
     if (events.length > maxEvents) events.splice(0, events.length - maxEvents);
@@ -280,9 +305,11 @@ export async function fetchContractEvents(options: ReadContractEventsOptions): P
 
   while (start < end && pages < maxPages) {
     options.signal?.throwIfAborted();
-    const page = cursor
-      ? await server.getEvents({ filters, cursor, limit })
-      : await server.getEvents({ filters, startLedger: start, endLedger: end, limit });
+    const page = await withRpcPriority({ priority: "background", tag: "events" }, () =>
+      cursor
+        ? server.getEvents({ filters, cursor, limit })
+        : server.getEvents({ filters, startLedger: start, endLedger: end, limit }),
+    );
     options.signal?.throwIfAborted();
     pages += 1;
 

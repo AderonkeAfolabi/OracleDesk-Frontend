@@ -7,6 +7,8 @@ import { useSearchParams } from "next/navigation";
 import { getTrace, type ReasoningTrace } from "@/lib/api/traces";
 import { fetchAndVerifyTrace } from "@/lib/stellar/trace";
 import { SafeTraceViewer } from "@/components/safe-trace-viewer";
+import { SafeText } from "@/components/safe-text";
+import { asDemoId, parseReasoningDetailParams, routes } from "@/lib/routes";
 
 export default function ReasoningTraceDetailPage() {
   return (
@@ -18,7 +20,8 @@ export default function ReasoningTraceDetailPage() {
 
 function ReasoningTraceDetailContent() {
   const searchParams = useSearchParams();
-  const traceId = searchParams.get("traceId");
+  const parsedParams = parseReasoningDetailParams(searchParams);
+  const traceId = parsedParams.ok ? (parsedParams.traceId ?? parsedParams.onChainTraceId) : null;
 
   const [trace, setTrace] = useState<ReasoningTrace | null>(null);
   const [verifiedContent, setVerifiedContent] = useState<unknown>(null);
@@ -73,7 +76,7 @@ function ReasoningTraceDetailContent() {
       <div className="flex items-center justify-between mb-6">
         <div>
           <Link
-            href="/reasoning"
+            href={routes.reasoning()}
             className="flex items-center gap-1.5 text-primary hover:underline text-xs font-label-caps mb-2"
           >
             <Icon name="arrow_back" className="text-sm" />
@@ -83,7 +86,9 @@ function ReasoningTraceDetailContent() {
             {traceId ? `Trace Detail: ${traceId.slice(0, 12)}…` : "Reasoning Trace Detail"}
           </h1>
           {trace?.market?.question && (
-            <p className="font-body-md text-on-surface-variant mt-1">Market: {trace.market.question}</p>
+            <p className="font-body-md text-on-surface-variant mt-1">
+              Market: <SafeText text={trace.market.question} />
+            </p>
           )}
         </div>
 
@@ -173,7 +178,7 @@ function ReasoningTraceDetailContent() {
                 <span className="font-label-caps text-on-surface-variant">CURRENT PRICE</span>
                 <div className="font-headline-md text-headline-md font-bold">0.68¢</div>
               </div>
-              <div className="text-right">
+              <div className="text-end">
                 <span className="font-label-caps text-secondary">POTENTIAL ROI</span>
                 <div className="font-headline-md text-headline-md font-bold text-secondary">
                   +47.1%
@@ -181,7 +186,7 @@ function ReasoningTraceDetailContent() {
               </div>
             </div>
             <Link 
-              href="/copy-trade?traceId=TRD-7724&marketId=MKT-9204"
+              href={routes.copyTrade({ traceId: asDemoId("TRD-7724"), marketId: asDemoId("MKT-9204") })}
               className="w-full bg-secondary text-primary-foreground font-headline-sm text-headline-sm py-4 rounded-xl flex items-center justify-center gap-3 hover:opacity-90 transition-opacity active:scale-[0.98] transform cursor-pointer"
             >
               <Icon name="bolt" filled />

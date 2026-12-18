@@ -7,19 +7,29 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { useMarket, useMarketQuestionIntegrity } from "@/lib/hooks/useMarkets";
 import { QuestionVerificationBadge } from "@/components/question-verification-badge";
+import { SafeText } from "@/components/safe-text";
+import { VerifiedQuestionViewer } from "@/components/market/verified-question-viewer";
+import dynamic from "next/dynamic";
 import { ResolverStatusPanel } from "@/components/resolver-status-panel";
+
+const LifecycleTimeline = dynamic(
+  () => import("@/components/market/lifecycle-timeline").then((m) => m.LifecycleTimeline),
+  { ssr: false, loading: () => <p className="text-xs text-on-surface-variant">Loading timeline…</p> },
+);
 import { getMarketByOnChainId, getResolution } from "@/lib/api/markets";
 import { ApiError } from "@/lib/api/client";
+import { parseQuickViewParams, routes } from "@/lib/routes";
 import { useOnChainMarket, usePosition } from "@/lib/hooks/useStellar";
 import { useWalletAddress } from "@/lib/contexts/WalletContext";
 import { useViewedAddress } from "@/lib/hooks/useViewedAddress";
 import { floatUsdcToRaw, formatBps, formatUsdcDisplay } from "@/lib/format/money";
-import { formatUsdc, bpsToPercent } from "@/lib/stellar/units";
+import { useFormat } from "@/lib/format/useFormat";
 import { useRecentPriceWindow } from "@/lib/hooks/usePriceHistory";
 import { Sparkline } from "@/components/charts/sparkline";
 import { MIN_TX_TIMEOUT_S, SAFETY_MARGIN_S } from "@/lib/stellar/deadline";
 import { TradeTape } from "@/components/market/trade-tape";
 import { BuyTicket } from "@/components/market/buy-ticket";
+import { SigningIdentities } from "@/components/tx-review";
 import { DevProfiler } from "@/lib/dev/profiler";
 import { ledgerClock, useLedgerClock } from "@/lib/stellar/ledger-clock";
 import { PushVerifiedStatus } from "@/components/push-verified-status";
@@ -53,11 +63,13 @@ export default function MarketQuickViewPage() {
 function MarketQuickViewContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const fromParam = searchParams.get("from");
-  const marketId = searchParams.get("marketId");
-  const onChainIdParam = searchParams.get("onChainId");
-  const initialSide = searchParams.get("side") === "NO" ? "No" : "Yes";
-  const fromPush = searchParams.get("from") === "push";
+  const parsedParams = parseQuickViewParams(searchParams);
+  const fromParam = parsedParams.ok ? parsedParams.from : null;
+  const marketId = parsedParams.ok ? parsedParams.marketId : null;
+  const onChainIdParam = parsedParams.ok ? parsedParams.onChainId : null;
+  const invalidLink = !parsedParams.ok;
+  const initialSide = parsedParams.ok && parsedParams.side === "NO" ? "No" : "Yes";
+  const fromPush = fromParam === "push";
 
   const closeToMarkets = useCallback(() => {
     if (fromParam === "markets") {
@@ -75,14 +87,14 @@ function MarketQuickViewContent() {
         // Fall back to push
       }
     }
-    router.push("/markets");
+    router.push(routes.markets());
   }, [fromParam, router]);
 
   const backendById = useMarket(marketId ?? undefined);
   // Opened from an on-chain id: the backend may or may not know this market.
   const backendByChainId = useQuery({
     queryKey: ["market-by-chain-id", onChainIdParam],
-    queryFn: () => getMarketByOnChainId(onChainIdParam as string),
+    queryFn: () => getMarketByOnChainId(onChainIdParam!),
     enabled: Boolean(onChainIdParam) && !marketId,
     retry: (count, err) => !(err instanceof ApiError && err.status === 404) && count < 2,
   });
@@ -96,6 +108,7 @@ function MarketQuickViewContent() {
     retry: false,
   });
 
+  const fmt = useFormat();
   const { address } = useWalletAddress();
   const { viewed } = useViewedAddress();
   const activeHolder = viewed ?? address;
@@ -124,9 +137,15 @@ function MarketQuickViewContent() {
     marketId,
     onChainMarketId,
     displayedQuestion: title,
-    metaUri: view?.market.meta_uri ?? market?.metaUri,
-    questionHash: view?.market.question_hash ?? market?.questionHash,
+    metaUri: view?.market.meta_uri ?? null,
+    questionHash: view?.market.question_hash ?? null,
+    hasChainRead: fromChain,
+    chainMarket: view?.market,
   });
+
+  const displayTitle = questionIntegrity.data?.status === "verified" && questionIntegrity.data.committedQuestion
+    ? questionIntegrity.data.committedQuestion
+    : title;
 
   const isLoading = backendById.isLoading || (backendByChainId.isLoading && !marketId) || (chain.isLoading && !market);
   const notFound = !market && !view;
@@ -144,14 +163,14 @@ function MarketQuickViewContent() {
     );
   }
 
-  if (notFound) {
+  if (notFound || invalidLink) {
     return (
       <main className="relative min-h-[calc(100vh-64px)] overflow-hidden bg-surface flex flex-col items-center justify-center p-6 text-center">
         <Dialog open onOpenChange={(o) => !o && closeToMarkets()}>
           <DialogContent aria-describedby={undefined} className="flex flex-col items-center justify-center p-6 text-center max-w-md">
             <Icon name="error" className="text-error text-6xl mb-4" />
             <DialogTitle className="text-headline-md mb-2">Market not found</DialogTitle>
-            <p className="text-on-surface-variant mb-6">The market you are looking for does not exist or could not be loaded.</p>
+            <p className="text-on-surface-variant mb-6">{invalidLink ? "This link has an invalid market id." : "The market you are looking for does not exist or could not be loaded."}</p>
             <button
               type="button"
               onClick={closeToMarkets}
@@ -169,12 +188,13 @@ function MarketQuickViewContent() {
     : market?.status ?? "";
   const categoryLabel = market?.category ?? view?.market.category.tag ?? "";
   const liquidityText = view
-    ? `$${formatUsdc(view.market.sets_minted, { maxDecimals: 2, grouping: true })}`
-    : market ? `$${market.totalLiquidity.toLocaleString()}` : "—";
+    ? `$${fmt.usdc(view.market.sets_minted, { maxDecimals: 2, grouping: true })}`
+    : market ? `${formatUsdcDisplay(BigInt(Math.round(market.totalLiquidity)))}` : "—";
   const w24 = priceWindow.data;
+  const activity = w24?.activity ?? null;
   const change = w24?.changeBps ?? null;
   const trend: "up" | "down" | "flat" = change === null || change === 0n ? "flat" : change > 0n ? "up" : "down";
-  const changePts = change === null ? null : `${change > 0n ? "+" : ""}${(Number(change) / 100).toFixed(2)}`;
+  const changePts = change === null ? null : `${change > 0n ? "+" : ""}${fmt.points(change, { decimals: 2 })}`;
   const periodText = w24?.reason === "too-young" ? "since opening" : "over the last 24 hours";
   const periodShort = w24?.reason === "too-young" ? "since opening" : "24h";
   const latestTrace = market?.reasoningTraces?.[0];
@@ -182,7 +202,7 @@ function MarketQuickViewContent() {
   return (
     <main className="relative min-h-[calc(100vh-64px)] overflow-hidden bg-surface">
       {/* Background decoration for terminal feel */}
-      <div className="fixed bottom-4 left-4 font-data-mono text-[10px] text-outline opacity-50 z-0 pointer-events-none">
+      <div className="fixed bottom-4 start-4 font-data-mono text-[10px] text-outline opacity-50 z-0 pointer-events-none">
         STELLAR TESTNET :: MARKET {onChainMarketId !== null ? `#${onChainMarketId}` : "NOT ON-CHAIN"}
       </div>
 
@@ -246,22 +266,26 @@ function MarketQuickViewContent() {
           {/* Content Area */}
           <div className="p-6 space-y-6">
             {/* Market Question */}
-            <div className="space-y-2">
+            <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <DialogTitle asChild>
                   <h2 className="font-headline-sm text-headline-sm text-on-surface leading-tight">
-                    {title}
+                    <SafeText text={displayTitle} />
                   </h2>
                 </DialogTitle>
                 {questionIntegrity.data && (
                   <QuestionVerificationBadge
                     status={questionIntegrity.data.status}
                     result={questionIntegrity.data}
+                    displayedText={title}
                   />
                 )}
               </div>
               {questionIntegrity.data?.status === "mismatch" && (
-                <QuestionVerificationBadge status="mismatch" result={questionIntegrity.data} />
+                <QuestionVerificationBadge status="mismatch" result={questionIntegrity.data} displayedText={title} />
+              )}
+              {questionIntegrity.data && (
+                <VerifiedQuestionViewer check={questionIntegrity.data} />
               )}
             </div>
 
@@ -284,13 +308,13 @@ function MarketQuickViewContent() {
                     </p>
                     <p className="sr-only">
                       YES {trend === "up" ? "rose" : trend === "down" ? "fell" : "was unchanged"} from{" "}
-                      {bpsToPercent(w24.points[0].yesBps)} to {bpsToPercent(w24.points[w24.points.length - 1].yesBps)} {periodText}{" "}
+                      {fmt.percent(w24.points[0].yesBps)} to {fmt.percent(w24.points[w24.points.length - 1].yesBps)} {periodText}{" "}
                       across {w24.trades} trades.
                     </p>
                   </>
                 )}
                 {view?.ledger != null && (
-                  <p className="text-[11px] text-outline font-data-mono">as of ledger {view.ledger.toLocaleString()}</p>
+                  <p className="text-[11px] text-outline font-data-mono">as of ledger {fmt.amount(BigInt(view.ledger), { decimals: 0, grouping: true })}</p>
                 )}
               </div>
               {w24 && w24.points.length >= 2 ? (
@@ -306,6 +330,40 @@ function MarketQuickViewContent() {
               )}
             </div>
 
+            {/* 24h On-Chain Activity */}
+            <div className="rounded-lg border border-outline-variant bg-surface-container-low p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-label-caps text-[10px] text-on-surface-variant uppercase tracking-wider">
+                  24h On-Chain Activity
+                </span>
+                {activity?.partial && (
+                  <span className="text-[10px] font-data-mono text-tertiary">
+                    partial window{activity.coveredHours !== null ? `: data covers the last ${activity.coveredHours} hours` : ""}
+                  </span>
+                )}
+              </div>
+              {priceWindow.isLoading ? (
+                <p className="text-xs text-on-surface-variant">Loading 24h activity…</p>
+              ) : activity?.status === "ready" ? (
+                <div className="grid grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <p className="text-[10px] text-on-surface-variant uppercase">Volume (24h)</p>
+                    <p className="font-data-mono font-bold text-on-surface">{formatUsdcDisplay(activity.volume24h)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-on-surface-variant uppercase">Fees (24h)</p>
+                    <p className="font-data-mono font-bold text-on-surface">{formatUsdcDisplay(activity.fees24h)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[10px] text-on-surface-variant uppercase">Traders · Trades</p>
+                    <p className="font-data-mono font-bold text-on-surface">{activity.uniqueTraders} · {activity.tradeCount}</p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-on-surface-variant">24h activity unavailable</p>
+              )}
+            </div>
+
             {/* Trading Module */}
             <div className="grid grid-cols-2 gap-3">
               <button
@@ -317,7 +375,7 @@ function MarketQuickViewContent() {
               >
                 <div className="flex justify-between items-center mb-1">
                   <span className="font-label-caps text-label-caps text-secondary font-bold">YES</span>
-                  <span className="font-data-mono text-data-mono text-on-surface">${(yesProb/100).toFixed(2)}</span>
+                  <span className="font-data-mono text-data-mono text-on-surface">${fmt.amount(BigInt(yesProb), { decimals: 2, minDecimals: 2 })}</span>
                 </div>
                 <div className="w-full bg-surface-container h-1 rounded-full overflow-hidden">
                   <div className="bg-secondary h-full transition-all duration-500" style={{ width: `${yesProb}%` }}></div>
@@ -331,7 +389,7 @@ function MarketQuickViewContent() {
               >
                 <div className="flex justify-between items-center mb-1">
                   <span className="font-label-caps text-label-caps text-tertiary font-bold">NO</span>
-                  <span className="font-data-mono text-data-mono text-on-surface">${(noProb/100).toFixed(2)}</span>
+                  <span className="font-data-mono text-data-mono text-on-surface">${fmt.amount(BigInt(noProb), { decimals: 2, minDecimals: 2 })}</span>
                 </div>
                 <div className="w-full bg-surface-container h-1 rounded-full overflow-hidden">
                   <div className="bg-tertiary h-full transition-all duration-500" style={{ width: `${noProb}%` }}></div>
@@ -341,7 +399,10 @@ function MarketQuickViewContent() {
 
             {/* Buy */}
             {onChainMarketId !== null && (
-              <BuyTicket onChainMarketId={onChainMarketId} side={side} amountInputRef={amountInputRef} />
+              <>
+                <SigningIdentities keys={["marketCore", "usdc"]} compact />
+                <BuyTicket onChainMarketId={onChainMarketId} side={side} amountInputRef={amountInputRef} />
+              </>
             )}
 
             {view && <CreatorPanel view={view} seed={backendSeed(view.market, market)} />}
@@ -350,11 +411,16 @@ function MarketQuickViewContent() {
 
             {/* Resolution Status & Commitment Panel */}
             <ResolverStatusPanel
+              onChainMarketId={onChainMarketId}
               resolverState={resolutionQuery.data?.resolverState ?? "Unconfigured"}
               marketStatus={statusLabel}
               resolutionHash={view?.market.resolution_hash ?? market?.resolutionHash ?? resolutionQuery.data?.resolutionHash}
               resolutionSpec={market?.resolutionSpec ?? resolutionQuery.data?.resolutionSpec}
             />
+
+            {onChainMarketId !== null && (
+              <LifecycleTimeline onChainMarketId={onChainMarketId} />
+            )}
 
             {/* AI Reasoning Snippet */}
             <div className="bg-[#f0f9fa] border border-primary-container/20 p-4 rounded-lg space-y-2 relative overflow-hidden">
@@ -374,7 +440,7 @@ function MarketQuickViewContent() {
                 </span>
                 {onChainMarketId !== null && (
                   <Link
-                    href={`/reasoning/verify?marketId=${market?.id ?? onChainMarketId}&onChainMarketId=${onChainMarketId}`}
+                    href={`/reasoning/verify?marketId=${encodeURIComponent(market?.id ?? String(onChainMarketId))}&onChainMarketId=${encodeURIComponent(String(onChainMarketId))}`}
                     className="inline-flex items-center gap-1 text-[11px] font-label-caps font-bold text-primary hover:underline"
                   >
                     <Icon name="fact_check" className="text-xs" />
@@ -382,7 +448,7 @@ function MarketQuickViewContent() {
                   </Link>
                 )}
               </div>
-              <div className="absolute right-0 bottom-0 opacity-5 translate-x-4 translate-y-4">
+              <div className="absolute end-0 bottom-0 opacity-5 translate-x-4 rtl:-translate-x-4 translate-y-4">
                 <Icon name="neurology" className="text-6xl" />
               </div>
             </div>
@@ -396,10 +462,10 @@ function MarketQuickViewContent() {
             </div>
             <div className="flex items-center gap-3 w-full sm:w-auto">
               {market && (
-                <Link href={`/markets/terminal?marketId=${market.id}`} className="flex-1 sm:flex-none font-label-caps text-label-caps text-primary hover:underline px-4 transition-all font-bold text-center">View Full Terminal</Link>
+                <Link href={`/markets/terminal?marketId=${encodeURIComponent(market.id)}`} className="flex-1 sm:flex-none font-label-caps text-label-caps text-primary hover:underline px-4 transition-all font-bold text-center">View Full Terminal</Link>
               )}
               {market && latestTrace && (
-                <Link href={`/copy-trade?marketId=${market.id}&traceId=${latestTrace.id}`} className="flex-1 sm:flex-none bg-primary text-primary-foreground px-6 py-2.5 rounded-lg font-label-caps text-label-caps hover:bg-primary-container active:scale-95 transition-all shadow-sm font-bold uppercase text-center">Copy Agent</Link>
+                <Link href={`/copy-trade?marketId=${encodeURIComponent(market.id)}&traceId=${encodeURIComponent(latestTrace.id)}`} className="flex-1 sm:flex-none bg-primary text-primary-foreground px-6 py-2.5 rounded-lg font-label-caps text-label-caps hover:bg-primary-container active:scale-95 transition-all shadow-sm font-bold uppercase text-center">Copy Agent</Link>
               )}
             </div>
           </div>

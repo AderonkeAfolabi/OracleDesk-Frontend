@@ -2,7 +2,8 @@ import { NETWORK_PASSPHRASE } from "@/lib/stellar/config";
 import type { Position } from "@/lib/stellar/generated/market-core";
 import type { ChainEvent } from "@/lib/stellar/events";
 import type { TrackedTx } from "@/lib/stellar/tx-tracker-core";
-import { isTradeEvent, isTraceEvent, isRaw, isHash } from "@/lib/realtime/types";
+import { isTradeEvent, isTraceEvent, isRaw, isHash, type VerifiedPositionExit } from "@/lib/realtime/types";
+import { phaseAt, RESOLUTION_GRACE_SECS } from "@/lib/stellar/resolution-deadline";
 import type { InboxItem } from "./store";
 
 const base = (owner: string, kind: InboxItem["kind"], id: string, createdAt: number): InboxItem => ({ owner, network: NETWORK_PASSPHRASE, kind, id: `${kind}:${id}`, createdAt, readAt: null, data: {} });
@@ -18,6 +19,24 @@ export function classifyTrace(payload: unknown, heldMarketIds: ReadonlySet<strin
   return { ...base(owner, "trace", payload.onChainTraceId, payload.closedAt ? Date.parse(payload.closedAt) : receivedAt),
     marketId: payload.onChainMarketId, txHash: payload.txHash, ledger: payload.ledger,
     data: { traceId: payload.traceId ?? "", onChainTraceId: payload.onChainTraceId, action: payload.action } };
+}
+/**
+ * Classifies a verified agent exit (#475) for a market this wallet still holds.
+ * Holdings are checked at classification time: telling someone to sell shares
+ * they no longer own is noise, so zero YES and zero NO returns null.
+ * The id is `position-exited:<onChainTraceId>`, so repeated deliveries de-duplicate on put.
+ */
+export function classifyPositionExited(
+  exit: VerifiedPositionExit,
+  owner: string,
+  holdings: ReadonlyMap<string, Pick<Position, "yes" | "no">>,
+  receivedAt = Date.now(),
+): InboxItem | null {
+  const held = holdings.get(exit.onChainMarketId);
+  if (!held || held.yes + held.no <= 0n) return null;
+  return { ...base(owner, "position-exited", exit.onChainTraceId, receivedAt),
+    marketId: exit.onChainMarketId,
+    data: { reason: exit.reason, onChainTraceId: exit.onChainTraceId } };
 }
 export function classifyResolved(event: ChainEvent, owner: string, position: Position): InboxItem | null {
   if (event.name !== "MarketResolved" || typeof event.data.market_id !== "bigint" || position.yes + position.no <= 0n || !Number.isFinite(eventTime(event))) return null;
@@ -37,6 +56,75 @@ export function classifyTracked(tx: TrackedTx, owner: string): InboxItem | null 
   if (tx.holder !== owner || tx.networkPassphrase !== NETWORK_PASSPHRASE || !isHash(tx.hash)) return null;
   if (tx.state !== "pending" && tx.state !== "failed" && tx.state !== "expired") return null;
   const kind = tx.state === "pending" ? "tx-pending" : "tx-failed";
+  const reason = tx.state === "expired" ? "expired" : tx.state === "failed" ? "error" : "pending";
   return { ...base(owner, kind, tx.hash, tx.submittedAt), txHash: tx.hash, marketId: tx.marketId, ledger: tx.ledger,
-    data: { action: tx.kind, message: tx.error?.message ?? (tx.state === "expired" ? "Transaction expired" : "Awaiting confirmation") } };
+    data: { action: tx.kind, reason, ...(tx.error?.code ? { errorCode: String(tx.error.code) } : {}) } };
+}
+
+/**
+ * Classifies a held, open, past-close_time market for resolution deadline warnings.
+ * Uses `id = "deadline:<kind>:<marketId>"` so each market emits at most one item per kind.
+ */
+export function classifyDeadline(
+  marketId: string,
+  closeTime: bigint,
+  ledgerNow: bigint,
+  owner: string,
+  position: Position,
+  uncertaintySecs = 0n,
+): InboxItem | null {
+  if (position.yes + position.no <= 0n) return null;
+  const resolutionDeadline = closeTime + RESOLUTION_GRACE_SECS;
+  const phase = phaseAt(
+    { closeTime, resolutionDeadline, fallbackOpensAt: null, resolverState: "Unconfigured" },
+    ledgerNow,
+    undefined,
+    uncertaintySecs,
+  );
+  if (phase !== "deadline-near" && phase !== "expirable") return null;
+  const kind = phase === "expirable" ? "deadline-passed" : "deadline-near";
+  return {
+    owner,
+    network: NETWORK_PASSPHRASE,
+    kind,
+    id: `deadline:${kind}:${marketId}`,
+    marketId,
+    createdAt: Number(ledgerNow) * 1000,
+    readAt: null,
+    data: {
+      closeTime: closeTime.toString(),
+      resolutionDeadline: resolutionDeadline.toString(),
+    },
+  };
+}
+
+/**
+ * Classifies a position or market entry whose TTL has crossed an expiration threshold.
+ * Emits id = `storage-expiring:${thresholdDays}:${marketId}` so each threshold is emitted at most once per market.
+ */
+export function classifyStorageExpiring(
+  marketId: string,
+  entryKind: "market" | "position",
+  ttlDays: number,
+  thresholdDays: number,
+  owner: string,
+  latestLedger: number,
+  createdAt = Date.now(),
+): InboxItem {
+  return {
+    owner,
+    network: NETWORK_PASSPHRASE,
+    kind: "storage-expiring",
+    id: `storage-expiring:${thresholdDays}:${marketId}`,
+    marketId,
+    ledger: latestLedger,
+    createdAt,
+    readAt: null,
+    data: {
+      marketId,
+      entryKind,
+      ttlDays: String(ttlDays),
+      thresholdDays: String(thresholdDays),
+    },
+  };
 }

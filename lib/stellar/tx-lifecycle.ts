@@ -1,3 +1,4 @@
+import { assertTradeWasm } from "./trade-v2";
 import { Address, rpc, xdr } from "@stellar/stellar-sdk";
 import { rpcServer } from "./clients";
 import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
@@ -8,6 +9,10 @@ import {
   type ContractName,
   type TxDescribedError,
 } from "./errors";
+import { integrityMonitor } from "./integrity-monitor";
+import type { TransactionDeadline } from "./deadline";
+
+const SUPERSEDED_MESSAGE = "This signature was replaced by a newer request and was not submitted.";
 
 export type { TxDescribedError };
 
@@ -43,7 +48,7 @@ export function decodeInvoke(envelope: xdr.TransactionEnvelope): { contractId: s
 export type TxPhase =
   | { name: "building" }
   | { name: "simulating" }
-  | { name: "awaiting-signature" }
+  | { name: "awaiting-signature"; deadline?: TransactionDeadline }
   | { name: "submitting"; hash: string }
   | { name: "pending"; hash: string; sentAt: number; attempts: number }
   | { name: "stuck"; hash: string; sinceLedger: number; suggestedFee: bigint }
@@ -75,6 +80,8 @@ export class TxLifecycle<T> {
   private phase: TxPhase = { name: "building" };
   private listeners = new Set<() => void>();
   private aborted = false;
+  /** Incremented per signing attempt; a signature from a superseded attempt is never submitted. */
+  private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly getServer: () => rpc.Server;
   private readonly contract: ContractName;
@@ -94,7 +101,7 @@ export class TxLifecycle<T> {
     this.getServer = typeof server === "function" ? server : () => server;
     this.contract = opts.contract;
     this.pollIntervalMs = opts.pollIntervalMs ?? 1000;
-    this.maxPollMs = opts.maxPollMs ?? 60_000;
+    this.maxPollMs = opts.maxPollMs ?? 300_000;
     this.onHash = opts.onHash;
   }
 
@@ -120,6 +127,11 @@ export class TxLifecycle<T> {
     }
   }
 
+  /** Invalidates the signature still pending in the wallet (e.g. "Need more time"). */
+  supersedeSigning(): void {
+    this.attempt++;
+  }
+
   abort(): void {
     this.aborted = true;
     if (this.timer) {
@@ -133,6 +145,11 @@ export class TxLifecycle<T> {
     parse: (v: xdr.ScVal | undefined) => T,
     onHash?: (hash: string) => void,
     beforeSubmit?: () => void | Promise<void>,
+    /** Called immediately before the wallet prompt opens (analytics, issue #125). */
+    onPrompt?: () => void,
+    /** Deadline the transaction was built with; shown as a countdown while signing. */
+    deadline?: TransactionDeadline,
+    expectWasm?: string,
   ): Promise<{ value: T; txHash: string; ledger: number }> {
     // 1. Simulating
     this.setPhase({ name: "simulating" });
@@ -146,15 +163,38 @@ export class TxLifecycle<T> {
       throw new UserFacingError(described, err);
     }
 
-    // 2. Awaiting signature
-    this.setPhase({ name: "awaiting-signature" });
+    // 1.5 Pre-sign integrity freshness check
     try {
+      const integritySnapshot = await integrityMonitor.ensureFresh();
+      if (expectWasm) assertTradeWasm(integritySnapshot.executables.marketCore, expectWasm);
+      if (integritySnapshot.status === "failed") {
+        const described: TxDescribedError = {
+          kind: "contract",
+          message: "This app is out of date with the deployed contracts. Trading is disabled until it's updated.",
+        };
+        this.setPhase({ name: "failed", hash: null, error: described });
+        throw new UserFacingError(described);
+      }
+    } catch (err) {
+      if (err instanceof UserFacingError) throw err;
+    }
+
+    // 2. Awaiting signature
+    const attempt = ++this.attempt;
+    this.setPhase({ name: "awaiting-signature", deadline });
+    try {
+      onPrompt?.();
       await tx.sign();
       await beforeSubmit?.();
     } catch (err) {
+      if (attempt !== this.attempt) throw new UserFacingError({ kind: "unknown", message: SUPERSEDED_MESSAGE }, err);
       const described: TxDescribedError = describeError(err, this.contract);
       this.setPhase({ name: "failed", hash: null, error: described });
       throw new UserFacingError(described, err);
+    }
+
+    if (attempt !== this.attempt) {
+      throw new UserFacingError({ kind: "unknown", message: SUPERSEDED_MESSAGE });
     }
 
     const signed = (tx as unknown as { signed?: { hash: () => Buffer; timeBounds?: { maxTime?: string | number } } }).signed;
@@ -276,7 +316,114 @@ export class TxLifecycle<T> {
           getRes.latestLedgerCloseTime !== undefined &&
           (getRes.latestLedgerCloseTime - initialLedgerCloseTime) * 1000 >= this.maxPollMs;
 
-        if (isPastTimeBound || isPastMaxPoll) {
+        if (isPastTimeBound || (isPastMaxPoll && !maxTime)) {
+          const error: TxDescribedError = {
+            kind: "expired",
+            submission: "not-found-after-timeout",
+            message: "Transaction expired before reaching a ledger.",
+          };
+          this.setPhase({ name: "expired", hash, lastLedgerSeen: getRes.latestLedger });
+          throw new UserFacingError(error, getRes);
+        }
+      }
+    }
+
+    throw new UserFacingError({
+      kind: "unknown",
+      message: "Transaction monitoring was aborted.",
+    });
+  }
+
+  /**
+   * Submit a pre-signed transaction envelope (e.g. multisig) and poll using
+   * ledger-bounded `timeBounds.maxTime` expiry rather than a fixed wall clock.
+   */
+  async submitSigned(
+    signed: import("@stellar/stellar-sdk").Transaction,
+    parse: (returnValue?: xdr.ScVal) => T = () => undefined as unknown as T,
+    onHash?: (hash: string) => void,
+  ): Promise<{ value: T; txHash: string; ledger: number }> {
+    const hash = signed.hash().toString("hex").toLowerCase();
+    this.onHash?.(hash);
+    onHash?.(hash);
+    this.setPhase({ name: "submitting", hash });
+
+    let sendRes: rpc.Api.SendTransactionResponse;
+    try {
+      sendRes = await this.getServer().sendTransaction(signed);
+    } catch (err) {
+      const described: TxDescribedError = {
+        ...describeError(err, this.contract),
+        submission: "rejected-by-network",
+      };
+      this.setPhase({ name: "failed", hash, error: described });
+      throw new UserFacingError(described, err);
+    }
+
+    if (sendRes.status === "TRY_AGAIN_LATER") {
+      const error: TxDescribedError = {
+        kind: "submission",
+        submission: "try-again-later",
+        message: "The network is busy. Please try again in a moment.",
+      };
+      this.setPhase({ name: "failed", hash, error });
+      throw new UserFacingError(error, sendRes);
+    }
+
+    if (sendRes.status === "ERROR") {
+      const error = describeSubmission(sendRes, this.contract);
+      this.setPhase({ name: "failed", hash, error });
+      throw new UserFacingError(error, sendRes);
+    }
+
+    const sentAt = Date.now();
+    let attempts = 0;
+    this.setPhase({ name: "pending", hash, sentAt, attempts });
+    let delayMs = this.pollIntervalMs;
+
+    while (!this.aborted) {
+      await new Promise((resolve) => {
+        this.timer = setTimeout(resolve, delayMs);
+      });
+      if (this.aborted) break;
+      attempts++;
+      delayMs = Math.min(Math.floor(delayMs * 1.5), 5000);
+
+      let getRes: rpc.Api.GetTransactionResponse;
+      try {
+        getRes = await this.getServer().getTransaction(hash);
+      } catch {
+        continue;
+      }
+
+      if (getRes.status === "SUCCESS") {
+        const value = parse(getRes.returnValue);
+        this.setPhase({
+          name: "confirmed",
+          hash,
+          ledger: getRes.ledger ?? getRes.latestLedger,
+          returnValue: getRes.returnValue,
+        });
+        return { value, txHash: hash, ledger: getRes.ledger };
+      }
+
+      if (getRes.status === "FAILED") {
+        const fullErrText = `${getRes.resultXdr ? String(getRes.resultXdr) : ""} ${getRes.resultMetaXdr ? String(getRes.resultMetaXdr) : ""}`;
+        const described = describeError(fullErrText || "Transaction failed on chain", this.contract);
+        const error: TxDescribedError = { ...described, submission: "failed-on-chain" };
+        this.setPhase({ name: "failed", hash, error });
+        throw new UserFacingError(error, getRes);
+      }
+
+      if (getRes.status === "NOT_FOUND") {
+        this.setPhase({ name: "pending", hash, sentAt, attempts });
+        const maxTimeRaw = signed.timeBounds?.maxTime;
+        const maxTime = maxTimeRaw ? BigInt(maxTimeRaw) : 0n;
+        if (
+          maxTime > 0n &&
+          getRes.latestLedgerCloseTime !== undefined &&
+          BigInt(getRes.latestLedgerCloseTime) > maxTime
+        ) {
           const error: TxDescribedError = {
             kind: "expired",
             submission: "not-found-after-timeout",

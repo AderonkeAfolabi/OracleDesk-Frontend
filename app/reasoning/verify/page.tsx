@@ -11,6 +11,7 @@ import { CONTRACTS, explorerAccount } from "@/lib/stellar/config";
 import { reasoningRegistry } from "@/lib/stellar/clients";
 import { read, bytesToHex } from "@/lib/stellar/typed-call";
 import { ipfsUrl, verifyTraceInWorker, type GatewayAttempt, type CidCheck, type TraceCheck } from "@/lib/stellar/trace";
+import { parseVerifyTraceParams, routes } from "@/lib/routes";
 import { SafeTraceViewer } from "@/components/safe-trace-viewer";
 import { MarketTraceAudit } from "@/components/market-trace-audit";
 import {
@@ -44,6 +45,9 @@ const GATEWAY_OUTCOME_LABEL: Record<GatewayAttempt["outcome"], string> = {
   network: "Unreachable",
   aborted: "Stopped",
   skipped: "Not needed",
+  "car-unsupported": "CAR unsupported",
+  "car-invalid": "CAR invalid",
+  "cid-hash-disagree": "CID & hash disagree",
 };
 
 const formatBytes = (bytes: number) => (bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
@@ -60,12 +64,14 @@ function describeCid(cidCheck: CidCheck | undefined, status: TraceCheck["status"
   switch (cidCheck) {
     case "match":
       return "CID check: the CID names these exact bytes.";
+    case "match-other-content":
+      return "The CID is valid, but the file it names is not the file whose hash was committed. The publisher's CID and hash disagree.";
     case "mismatch":
       return status === "verified"
         ? "CID check: the CID doesn't name these bytes, but the on-chain hash does. The publish is inconsistent."
         : "CID check: the CID doesn't name these bytes either. The gateway may have served the wrong object.";
     case "unsupported":
-      return "CID check: not checkable here (only single-block raw CIDs are checked).";
+      return "CID check: not checkable here (unsupported CID format).";
     case "invalid":
       return "CID check: not a valid CID, so it wasn't checked.";
     default:
@@ -85,10 +91,13 @@ function VerifyTraceContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const queryClient = useQueryClient();
-  const traceId = searchParams.get("traceId");
-  const onChainTraceIdParam = searchParams.get("onChainTraceId");
-  const marketIdParam = searchParams.get("marketId");
-  const onChainMarketIdParam = searchParams.get("onChainMarketId");
+  const parsedParams = parseVerifyTraceParams(searchParams);
+  const traceId = parsedParams.ok ? parsedParams.traceId : null;
+  const onChainTraceIdParam = parsedParams.ok ? parsedParams.onChainTraceId : null;
+  const marketIdParam = parsedParams.ok ? parsedParams.marketId : null;
+  const onChainMarketIdParam = parsedParams.ok ? parsedParams.onChainMarketId : null;
+  const invalidTraceLink = !parsedParams.ok && parsedParams.invalid.includes("traceId");
+  const invalidChainLink = !parsedParams.ok && parsedParams.invalid.includes("onChainTraceId");
 
   const [activeTab, setActiveTab] = useState<"trace" | "market">(
     marketIdParam || onChainMarketIdParam ? "market" : "trace",
@@ -129,7 +138,7 @@ function VerifyTraceContent() {
   };
 
   const startVerification = async () => {
-    if (isVerifying || isComplete || (!traceId && !onChainTraceIdParam)) return;
+    if (isVerifying || isComplete || invalidTraceLink || invalidChainLink || (!traceId && !onChainTraceIdParam)) return;
     setIsVerifying(true);
     setStatusLabel("Checking…");
     setTerminalLogs([]);
@@ -137,18 +146,20 @@ function VerifyTraceContent() {
 
     try {
       // 1. Which on-chain trace?
-      let onChainTraceId = onChainTraceIdParam;
+      let onChainTraceId: string | null = onChainTraceIdParam;
       if (!onChainTraceId && traceId) {
         log(">> [INIT] Looking up the trace in OracleDesk…", 10);
         const trace = await getTrace(traceId);
         onChainTraceId = trace.onChainTraceId ?? null;
         if (!onChainTraceId) return fail("This trace hasn't been published on-chain yet, so there is nothing to verify against.");
       }
+      const traceIdOnChain = parseU64(onChainTraceId);
+      if (!traceIdOnChain) return fail("This link has an invalid trace id.");
 
       // 2. Read the commitment from reasoning-registry.
-      log(`>> [CHAIN] reasoning_registry.get_trace(${onChainTraceId}) on ${CONTRACTS.reasoningRegistry.slice(0, 8)}…`, 30);
+      log(`>> [CHAIN] reasoning_registry.get_trace(${traceIdOnChain}) on ${CONTRACTS.reasoningRegistry.slice(0, 8)}…`, 30);
       const onChain = read(
-        await reasoningRegistry().get_trace({ trace_id: BigInt(onChainTraceId as string) }),
+        await reasoningRegistry().get_trace({ trace_id: BigInt(traceIdOnChain) }),
         "reasoningRegistry",
       );
       const storedHash = bytesToHex(onChain.trace_hash);
@@ -176,7 +187,7 @@ function VerifyTraceContent() {
       const result: VerificationResult = {
         verified: check.status === "verified",
         status: check.status,
-        onChainTraceId: onChainTraceId as string,
+        onChainTraceId: traceIdOnChain,
         ipfsCid: onChain.ipfs_cid,
         storedHash,
         computedHash: check.status === "unavailable" ? null : check.computedHash,
@@ -190,7 +201,7 @@ function VerifyTraceContent() {
       } else {
         log(`>> [LOCAL] sha256 of the bytes received: ${check.computedHash}`, 90);
       }
-      queryClient.setQueryData(["stellar", "trace", onChainTraceId], undefined);
+      queryClient.setQueryData(["stellar", "trace", traceIdOnChain], undefined);
       completeVerification(result);
     } catch (err) {
       abortRef.current = null;
@@ -250,7 +261,7 @@ function VerifyTraceContent() {
       </div>
 
       <LiveRegion message={verifyAnnouncement} />
-      <Dialog open onOpenChange={(open) => !open && router.push("/reasoning")}>
+      <Dialog open onOpenChange={(open) => !open && router.push(routes.reasoning())}>
         <DialogContent
           className={`bg-white w-full ${activeTab === "market" ? "max-w-5xl" : "max-w-2xl"} my-8 rounded-xl border border-outline-variant shadow-2xl overflow-hidden flex flex-col p-0 max-h-[90vh]`}
         >
@@ -402,12 +413,12 @@ function VerifyTraceContent() {
                     </div>
                     <div className="flex flex-col gap-2">
                       {verificationResult.ipfsCid && (
-                        <a className={`flex items-center gap-2 px-4 py-2 bg-white border ${verificationResult.verified ? 'border-secondary text-secondary' : 'border-error text-error'} font-label-caps rounded hover:brightness-95 transition-all text-xs`} href={ipfsUrl(verificationResult.ipfsCid)} target="_blank" rel="noopener noreferrer">
+                        <a className={`flex items-center gap-2 px-4 py-2 bg-white border ${verificationResult.verified ? 'border-secondary text-secondary' : 'border-error text-error'} font-label-caps rounded hover:brightness-95 transition-all text-xs`} href={ipfsUrl(verificationResult.ipfsCid) ?? undefined} target="_blank" rel="noopener noreferrer">
                           <Icon name="link" className="text-sm" />
                           View IPFS
                         </a>
                       )}
-                      <a className={`flex items-center gap-2 px-4 py-2 bg-white border ${verificationResult.verified ? 'border-secondary text-secondary' : 'border-error text-error'} font-label-caps rounded hover:brightness-95 transition-all text-xs`} href={explorerAccount(CONTRACTS.reasoningRegistry)} target="_blank" rel="noopener noreferrer">
+                      <a className={`flex items-center gap-2 px-4 py-2 bg-white border ${verificationResult.verified ? 'border-secondary text-secondary' : 'border-error text-error'} font-label-caps rounded hover:brightness-95 transition-all text-xs`} href={explorerAccount(CONTRACTS.reasoningRegistry) ?? undefined} target="_blank" rel="noopener noreferrer">
                         <Icon name="search" className="text-sm" />
                         View on Stellar Expert
                       </a>
@@ -432,22 +443,22 @@ function VerifyTraceContent() {
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs font-data-mono text-on-surface">
                       <thead>
-                        <tr className="text-left text-on-surface-variant">
-                          <th className="pr-3 pb-1 font-normal">Gateway</th>
-                          <th className="pr-3 pb-1 font-normal">Outcome</th>
-                          <th className="pr-3 pb-1 font-normal">Time</th>
+                        <tr className="text-start text-on-surface-variant">
+                          <th className="pe-3 pb-1 font-normal">Gateway</th>
+                          <th className="pe-3 pb-1 font-normal">Outcome</th>
+                          <th className="pe-3 pb-1 font-normal">Time</th>
                           <th className="pb-1 font-normal">Bytes</th>
                         </tr>
                       </thead>
                       <tbody>
                         {verificationResult.attempts.map((attempt, i) => (
                           <tr key={`${attempt.gateway}-${i}`}>
-                            <td className="pr-3 py-1">{hostOf(attempt.gateway)}</td>
-                            <td className="pr-3 py-1">
+                            <td className="pe-3 py-1">{hostOf(attempt.gateway)}</td>
+                            <td className="pe-3 py-1">
                               {GATEWAY_OUTCOME_LABEL[attempt.outcome]}
                               {attempt.status ? ` (${attempt.status})` : ""}
                             </td>
-                            <td className="pr-3 py-1">{attempt.outcome === "skipped" ? "—" : `${attempt.ms} ms`}</td>
+                            <td className="pe-3 py-1">{attempt.outcome === "skipped" ? "—" : `${attempt.ms} ms`}</td>
                             <td className="py-1">{attempt.bytes !== undefined ? formatBytes(attempt.bytes) : "—"}</td>
                           </tr>
                         ))}
@@ -467,13 +478,13 @@ function VerifyTraceContent() {
           {activeTab === "market" ? (
             <div className="p-4 bg-surface-container-low border-t border-outline-variant flex justify-between items-center text-xs text-on-surface-variant font-data-mono shrink-0">
               <span>Contract: {CONTRACTS.reasoningRegistry.slice(0, 10)}…</span>
-              <Link href="/reasoning" className="px-4 py-2 font-label-caps text-primary hover:underline font-bold uppercase">
+              <Link href={routes.reasoning()} className="px-4 py-2 font-label-caps text-primary hover:underline font-bold uppercase">
                 Back to Feed
               </Link>
             </div>
           ) : (
             <div className="p-6 bg-surface-container-low border-t border-outline-variant flex justify-end gap-3 shrink-0">
-              <Link href="/reasoning" className="px-6 py-2 font-label-caps text-on-surface-variant hover:text-on-surface transition-colors uppercase">
+              <Link href={routes.reasoning()} className="px-6 py-2 font-label-caps text-on-surface-variant hover:text-on-surface transition-colors uppercase">
                 {isComplete ? "BACK TO FEED" : "CANCEL AUDIT"}
               </Link>
 
@@ -485,7 +496,7 @@ function VerifyTraceContent() {
 
               <button 
                 className={`px-8 py-2 text-primary-foreground font-label-caps rounded transition-all active:scale-95 ${isComplete ? (verificationResult?.verified ? 'bg-secondary' : 'bg-error') : 'bg-primary hover:bg-primary-container'} ${(isVerifying && !isComplete) ? 'opacity-50 cursor-not-allowed' : ''}`}
-                onClick={() => isComplete ? router.push('/reasoning') : startVerification()}
+                onClick={() => isComplete ? router.push(routes.reasoning()) : startVerification()}
                 disabled={isVerifying && !isComplete}
               >
                 {isComplete ? "DONE" : isVerifying ? "VERIFYING..." : "BEGIN VERIFICATION"}

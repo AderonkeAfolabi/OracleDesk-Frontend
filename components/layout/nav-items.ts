@@ -1,38 +1,50 @@
+import type { Route } from "next";
+import type { MessageKey } from "@/lib/i18n";
+import { routes } from "@/lib/routes";
+
 export interface NavItem {
+  /** English label; surfaces outside the migrated navbar (command palette, mobile nav) still read it. */
   label: string;
-  href: string;
-  children?: { label: string; href: string }[];
+  /** Catalog key the navbar renders through `t()`. */
+  labelKey: MessageKey;
+  href: Route;
+  children?: { label: string; labelKey: MessageKey; href: Route }[];
+  /** Permission required to view this item in navigation (RBAC) */
+  permission?: "admin.read";
 }
 
 export const NAV_ITEMS: readonly NavItem[] = [
   {
-    label: "Markets",
-    href: "/markets",
+    label: "Markets", labelKey: "nav.markets",
+    href: routes.markets(),
     children: [
-      { label: "Live Terminal", href: "/markets/terminal" },
-      { label: "Active Market Detail", href: "/market" },
+      { label: "Live Terminal", labelKey: "nav.liveTerminal", href: routes.marketsTerminal() },
+      { label: "Active Market Detail", labelKey: "nav.activeMarketDetail", href: routes.market() },
+      { label: "FPMM Explainer", labelKey: "nav.fpmmExplainer", href: routes.learnFpmm() },
+      { label: "Glossary", labelKey: "nav.glossary", href: routes.glossary() },
     ],
   },
   {
-    label: "Reasoning",
-    href: "/reasoning",
+    label: "Reasoning", labelKey: "nav.reasoning",
+    href: routes.reasoning(),
   },
   {
-    label: "Portfolio",
-    href: "/portfolio",
+    label: "Portfolio", labelKey: "nav.portfolio",
+    href: routes.portfolio(),
     children: [
-      { label: "Active Positions", href: "/portfolio" },
-      { label: "Analytics", href: "/portfolio/analytics" },
-      { label: "Portfolio & Assets", href: "/portfolio/wallets" },
+      { label: "Active Positions", labelKey: "nav.activePositions", href: routes.portfolio() },
+      { label: "Analytics", labelKey: "nav.analytics", href: routes.portfolioAnalytics() },
+      { label: "Portfolio & Assets", labelKey: "nav.portfolioAssets", href: routes.portfolioWallets() },
     ],
   },
   {
-    label: "Stats",
-    href: "/stats",
+    label: "Stats", labelKey: "nav.stats",
+    href: routes.stats(),
   },
   {
-    label: "Admin",
-    href: "/admin",
+    label: "Admin", labelKey: "nav.admin",
+    href: routes.admin(),
+    permission: "admin.read",
   },
 ] as const;
 

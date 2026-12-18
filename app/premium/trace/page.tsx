@@ -13,6 +13,8 @@ import { formatUsdc, formatXlm } from "@/lib/stellar/units";
 import type { TxPhase } from "@/lib/stellar/tx-lifecycle";
 import type { ReviewModel } from "@/lib/stellar/tx-decode";
 import { TxReview, TxReviewPreferenceControl, shouldSkipTxReview } from "@/components/tx-review";
+import { SafeText } from "@/components/safe-text";
+import { parsePremiumTraceParams, routes } from "@/lib/routes";
 import {
   deriveDailyPassExpiry,
   deriveUnlockRoutes,
@@ -67,7 +69,7 @@ function ReceiptRow({ event }: { event: PaymentEvent }) {
       </div>
       {event.txHash ? (
         <a
-          href={explorerTx(event.txHash)}
+          href={explorerTx(event.txHash) ?? undefined}
           target="_blank"
           rel="noopener noreferrer"
           className="font-data-mono text-[11px] text-primary hover:underline shrink-0"
@@ -98,7 +100,8 @@ export default function UnlockPremiumTracePage() {
 
 function UnlockPremiumTraceContent() {
   const searchParams = useSearchParams();
-  const traceId = searchParams.get("traceId");
+  const parsedParams = parsePremiumTraceParams(searchParams);
+  const traceId = parsedParams.ok ? parsedParams.traceId : null;
 
   const { address, isConnected, isWrongNetwork, openModal, ensureSession } = useWallet();
   const traceQuery = useTrace(traceId ?? undefined);
@@ -201,7 +204,7 @@ function UnlockPremiumTraceContent() {
         <p className="text-body-md text-on-surface-variant mb-6">
           Open this page from a reasoning trace to see its access state, prices and payment receipts.
         </p>
-        <Link href="/reasoning" className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-caps uppercase">
+        <Link href={routes.reasoning()} className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-caps uppercase">
           Browse reasoning traces
         </Link>
       </main>
@@ -224,7 +227,7 @@ function UnlockPremiumTraceContent() {
         <p className="text-body-md text-on-surface-variant mb-6">
           {traceQuery.error instanceof Error ? traceQuery.error.message : "We couldn't load this reasoning trace."}
         </p>
-        <Link href="/reasoning" className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-caps uppercase">
+        <Link href={routes.reasoning()} className="bg-primary text-on-primary px-6 py-2 rounded-lg font-label-caps uppercase">
           Back to reasoning
         </Link>
       </main>
@@ -242,13 +245,15 @@ function UnlockPremiumTraceContent() {
             <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
               <div>
                 <p className="font-label-caps text-label-caps text-on-surface-variant mb-1">Reasoning Trace</p>
-                <h1 className="font-headline-md text-headline-md text-on-surface">{trace.market.question}</h1>
-                <p className="mt-2 font-data-mono text-[12px] text-on-surface-variant">
-                  {trace.agentType} · edge {Math.round(trace.edge * 100)}% · estimate{" "}
+                <h1 className="font-headline-md text-headline-md text-on-surface">
+                  <SafeText text={trace.market.question} />
+                </h1>
+                <p className="mt-2 font-data-mono text-[12px] text-on-surface-variant flex items-center gap-1.5 flex-wrap">
+                  <SafeText text={trace.agentType} /> · edge {Math.round(trace.edge * 100)}% · estimate{" "}
                   {Math.round(trace.probabilityEstimate * 100)}% · {new Date(trace.createdAt).toLocaleDateString()}
                 </p>
               </div>
-              <div className="text-right">
+              <div className="text-end">
                 <span
                   className={`inline-block px-3 py-1 rounded-full font-label-caps text-label-caps font-bold ${
                     accessLevel === "DAILY_PASS" || accessLevel === "PER_TRACE"
@@ -368,7 +373,7 @@ function UnlockPremiumTraceContent() {
                   <span>{renderTxPhase(transfer.phase) ?? "Processing payment…"}</span>
                   {"hash" in transfer.phase && transfer.phase.hash && (
                     <a
-                      href={explorerTx(transfer.phase.hash)}
+                      href={explorerTx(transfer.phase.hash) ?? undefined}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="underline font-data-mono"

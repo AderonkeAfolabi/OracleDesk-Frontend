@@ -1,12 +1,14 @@
 import { describe, expectTypeOf, it } from "vitest";
 import { read } from "../typed-call";
 import type { MarketCoreClient, RegistryClient, Value } from "../typed-call";
-import { marketCore, reasoningRegistry } from "../clients";
+import { marketCore, reasoningRegistry, resolver } from "../clients";
 import type { Market, Position, Outcome } from "../generated/market-core";
-import type { Trace } from "../generated/reasoning-registry";
+import type { Trace, TraceAction } from "../generated/reasoning-registry";
+import type { ResolutionState } from "../generated/resolver";
 
 type MC = MarketCoreClient;
 type RR = RegistryClient;
+type RS = ReturnType<typeof resolver>;
 
 describe("Type inference for binding return types via Value<C, K>", () => {
   it("pins return types of all binding methods used by the application", () => {
@@ -23,10 +25,14 @@ describe("Type inference for binding return types via Value<C, K>", () => {
       ipfs_cid: string;
       market_id: bigint;
       agent: string;
-      action: string;
+      action: TraceAction;
       published_at: bigint;
     }>();
     expectTypeOf<Value<RR, "get_trace">>().toEqualTypeOf<Trace>();
+    expectTypeOf<Value<RS, "resolution_deadline">>().toEqualTypeOf<bigint>();
+    expectTypeOf<Value<RS, "expire_market">>().toEqualTypeOf<void>();
+    expectTypeOf<Value<RS, "open_fallback">>().toEqualTypeOf<void>();
+    expectTypeOf<Value<RS, "state">>().toEqualTypeOf<ResolutionState>();
   });
 
   it("guards against inference collapsing to any", () => {
@@ -57,6 +63,9 @@ describe("Type inference for binding return types via Value<C, K>", () => {
       collateral_out: bigint;
       max_shares_in: bigint;
     }>();
+
+    expectTypeOf<Parameters<MC["claim_lp_fees"]>[0]>().toEqualTypeOf<{ market_id: bigint }>();
+    expectTypeOf<Parameters<MC["redeem_many"]>[0]>().toEqualTypeOf<{ holder: string; market_ids: bigint[] }>();
 
     expectTypeOf<Parameters<MC["redeem"]>[0]>().toEqualTypeOf<{
       holder: string;

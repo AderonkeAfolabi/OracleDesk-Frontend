@@ -14,14 +14,29 @@ static policy emitted by `next.config.ts` `headers()`:
 - `style-src` allows inline styles because React `style={{…}}` props and the
   wallet kit's runtime styles (twind) need them. This is limited to styles;
   `script-src` stays strict.
-- `connect-src` is built from the configured `NEXT_PUBLIC_API_URL`,
-  `NEXT_PUBLIC_STELLAR_RPC_URL`, the first IPFS gateway, `NEXT_PUBLIC_X402_URL`
-  (skipped when empty) and the socket.io origin derived from the API origin
-  (`ws:`/`wss:`). Changing `.env.local` changes the policy.
+- `connect-src` is built by `lib/security/connect-origins.mjs` from the
+  validated runtime configuration. Changing `.env.local` changes the policy.
+- Before a mainnet build, add the issuer's home domain to
+  `NEXT_PUBLIC_STELLAR_TOML_DOMAINS`. If the `stellar.toml` redirects to a
+  different host, add that host too because CSP is checked on every redirect
+  hop.
 - Optional reporting: `NEXT_PUBLIC_CSP_REPORT_URL` adds `report-uri` and
   `report-to`.
 
-`lib/security/csp.ts` is pure and unit-tested; `next.config.ts` and
+| Variable | `connect-src` origins |
+| --- | --- |
+| `NEXT_PUBLIC_API_URL` | API origin and derived `ws:`/`wss:` socket origin |
+| `NEXT_PUBLIC_STELLAR_RPC_URL`, `NEXT_PUBLIC_STELLAR_RPC_URLS` | Primary and failover RPC origins |
+| `NEXT_PUBLIC_IPFS_GATEWAY_URL` | Every configured IPFS gateway origin |
+| `NEXT_PUBLIC_IPFS_TRUSTLESS_GATEWAYS` | Every configured trustless gateway origin |
+| `NEXT_PUBLIC_X402_URL` | x402 origin, when configured |
+| `NEXT_PUBLIC_STELLAR_TOML_DOMAINS` | `https://` origin for each allowed issuer hostname |
+| `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` | WalletConnect relay/verification origins, only when configured |
+| Development mode | `ws://localhost:*` and `ws://127.0.0.1:*` |
+
+Wallet popup origins for Albedo and Trezor are included independently of
+WalletConnect configuration. The relay and popup lists are maintained in
+`lib/security/connect-origins.mjs`. `lib/security/csp.ts` is pure and unit-tested; `next.config.ts` and
 `scripts/check-headers.mjs` both use the same builder. Next 16 renamed
 `middleware.ts` to `proxy.ts`; no proxy is used here, so the repositories'
 `node_modules/next/dist/docs/01-app/03-api-reference/02-file-conventions/proxy.md`
@@ -43,9 +58,10 @@ production.
 ## Wallet kit origins
 
 The kit's modal injects styles at runtime and some modules open popups or
-iframes. `WALLET_CONNECT_ORIGINS` in `lib/security/csp.ts` lists
-WalletConnect's relay, Albedo and Trezor Connect, each with a comment. When a
-new module is added, connect it under report-only first and record the
+iframes. `WALLET_CONNECT_ORIGINS` and `WALLET_POPUP_ORIGINS` in
+`lib/security/connect-origins.mjs` list the relay, Albedo and Trezor endpoints.
+WalletConnect relay origins are included only when a project id is configured.
+When a new module is added, connect it under report-only first and record the
 violations before adding an origin.
 
 ## Trusted Types and remaining work
@@ -60,3 +76,27 @@ Rollout: ship report-only, collect reports for a release, fix violations, then
 set `NEXT_PUBLIC_CSP_ENFORCE=1`. The header check (`npm run check:headers`)
 asserts every header on `/`, `/markets`, `/markets/quick-view`,
 `/reasoning/verify`, `/premium` and `/copy-trade`.
+
+## Collateral asset issuer verification (SEP-1)
+
+`lib/stellar/issuer-verification.ts` verifies the collateral asset's issuer
+through SEP-1 (`home_domain` on the issuer account →
+`https://<domain>/.well-known/stellar.toml` → matching `[[CURRENCIES]]` entry
+with both `code` and `issuer`, plus `[DOCUMENTATION] ORG_NAME`).
+
+- **Trust limit**: This proves only that the issuer account and the domain's
+  `stellar.toml` agree; it does **not** prove the organization is trustworthy or
+  that an asset is official Circle USDC. For mainnet, always pin the expected
+  issuer in `NEXT_PUBLIC_USDC_ASSET` as the primary control, treating SEP-1
+  verification as a second line of defense.
+- **Browser CORS limitation**: SEP-1 requires `Access-Control-Allow-Origin: *`
+  on `stellar.toml`. Many issuers do not configure CORS headers, causing browser
+  fetches to fail. Network and CORS failures are reported as `"unverifiable"`
+  (distinct from `"unverified"`), without any proxy or backend workaround.
+- **Mainnet vs. testnet**: Mainnet fails closed (trustline creation and trading
+  are blocked without an override when `status !== "verified"`). Testnet warns
+  but allows, since the default test asset is self-issued and may lack a
+  `home_domain`.
+- **CSP allow-list**: Production issuer verification fetches only domains in
+  `NEXT_PUBLIC_STELLAR_TOML_DOMAINS`; an unlisted home domain returns
+  `"csp-blocked"` before making a request.

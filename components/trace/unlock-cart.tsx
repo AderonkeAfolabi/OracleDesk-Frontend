@@ -2,9 +2,13 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { Icon } from "@/components/ui/icon";
 import { useWallet } from "@/lib/contexts/WalletContext";
+import { useWalletMeta } from "@/lib/stellar/WalletProvider";
+import { effectiveCaps } from "@/lib/stellar/wallet-capabilities";
 import { X402_ENABLED, useUnlockCart, useX402UnlockDeps } from "@/lib/hooks/useX402";
 import { unlockTrace } from "@/lib/x402/client";
+import { browserJournal } from "@/lib/x402/recovery";
 import {
   planCheckout,
   receiptToJson,
@@ -16,6 +20,7 @@ import {
 } from "@/lib/x402/cart";
 import { formatX402Amount } from "@/lib/x402/format";
 import { STELLAR_NETWORK_ID } from "@/lib/stellar/config";
+import { SafeText } from "@/components/safe-text";
 
 const STATUS_LABEL: Record<CartStatus, string> = {
   queued: "Queued",
@@ -57,7 +62,10 @@ function downloadReceipt(receipt: CheckoutReceipt) {
  */
 export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeof useUnlockCart>; dailyPassPriceRaw: bigint | null }) {
   const { address, openModal } = useWallet();
+  const { selectedWalletId } = useWalletMeta();
   const deps = useX402UnlockDeps();
+  // Known-unsupported wallets get an explanation before any quote or checkout starts.
+  const walletCannotUnlock = Boolean(address) && effectiveCaps(selectedWalletId).signAuthEntry === "no";
   const [open, setOpen] = useState(false);
   const [running, setRunning] = useState(false);
   const [receipt, setReceipt] = useState<CheckoutReceipt | null>(null);
@@ -68,8 +76,8 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
 
   // Quote new items while the drawer is open (from each trace's live 402).
   useEffect(() => {
-    if (open && !running && pendingQuotes > 0) void quote();
-  }, [open, running, pendingQuotes, quote]);
+    if (open && !running && !walletCannotUnlock && pendingQuotes > 0) void quote();
+  }, [open, running, pendingQuotes, quote, walletCannotUnlock]);
 
   // A disconnect or account switch ends the run; the partial receipt stays.
   useEffect(() => {
@@ -87,6 +95,8 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
       await openModal();
       return;
     }
+    const journal = browserJournal();
+    if (!journal) return;
     controller.current = new AbortController();
     runWallet.current = address;
     setRunning(true);
@@ -101,6 +111,7 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
             unlockTrace({ onChainTraceId: item.onChainTraceId, wallet: address, evaluate, payAgainIfExpired: true }, deps),
           confirmedTotalRaw: plan.totalRaw,
           decidePriceChange: (item, quotedRaw, newRaw) => new Promise((resolve) => setDecision({ item, quotedRaw, newRaw, resolve })),
+          journal,
         },
         cart.updateItem,
         controller.current.signal,
@@ -127,22 +138,18 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 z-40 px-5 py-3 bg-primary text-primary-foreground rounded-full shadow-lg font-label-caps text-label-caps flex items-center gap-2"
+        className="fixed bottom-6 end-6 z-40 px-5 py-3 bg-primary text-primary-foreground rounded-full shadow-lg font-label-caps text-label-caps flex items-center gap-2"
       >
-        <span className="material-symbols-outlined" aria-hidden>
-          shopping_cart
-        </span>
+        <Icon name="shopping_cart" aria-hidden />
         Unlock list ({items.length})
       </button>
 
       {open && (
-        <aside role="dialog" aria-label="Unlock list" className="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-surface border-l border-outline-variant shadow-xl flex flex-col">
+        <aside role="dialog" aria-label="Unlock list" className="fixed inset-y-0 end-0 z-50 w-full max-w-md bg-surface border-s border-outline-variant shadow-xl flex flex-col">
           <div className="p-6 border-b border-outline-variant flex items-center justify-between">
             <h2 className="font-headline-sm text-headline-sm">Unlock list</h2>
             <button type="button" onClick={() => setOpen(false)} disabled={running} className="text-on-surface-variant hover:text-on-surface disabled:opacity-50" aria-label="Close unlock list">
-              <span className="material-symbols-outlined" aria-hidden>
-                close
-              </span>
+              <Icon name="close" aria-hidden />
             </button>
           </div>
 
@@ -150,7 +157,7 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
             {items.map((item) => (
               <li key={item.onChainTraceId} className="p-4 space-y-1">
                 <div className="flex items-start justify-between gap-3">
-                  <p className="text-sm font-semibold text-on-surface">{item.marketQuestion}</p>
+                  <p className="text-sm font-semibold text-on-surface"><SafeText text={item.marketQuestion} /></p>
                   {!running && !receipt && (
                     <button type="button" onClick={() => cart.remove(item.onChainTraceId)} className="text-[12px] text-on-surface-variant hover:underline shrink-0">
                       Remove
@@ -180,7 +187,7 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
             {decision ? (
               <div role="alertdialog" aria-label="Price changed" className="space-y-2">
                 <p className="text-sm text-on-surface">
-                  The price of &quot;{decision.item.marketQuestion}&quot; rose from {formatX402Amount(decision.quotedRaw, pricing, true)} to{" "}
+                  The price of &quot;<SafeText text={decision.item.marketQuestion} />&quot; rose from {formatX402Amount(decision.quotedRaw, pricing, true)} to{" "}
                   {formatX402Amount(decision.newRaw, pricing, true)}.
                 </p>
                 <div className="flex flex-wrap gap-2">
@@ -200,6 +207,11 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
                 <p className="text-sm text-on-surface">
                   Paid {formatX402Amount(receipt.totalPaidRaw, pricing, true)} for {receipt.lines.filter((l) => l.status === "unlocked").length} of {receipt.lines.length} traces.
                 </p>
+                {receipt.totalReservedRaw > 0n && (
+                  <p className="text-sm text-on-surface">
+                    Pending settlement: {formatX402Amount(receipt.totalReservedRaw, pricing, true)}. These payments were signed and may still complete. Reopen the trace to finish delivery; you will not be charged twice.
+                  </p>
+                )}
                 {receipt.needsSupport && (
                   <p className="text-sm text-error">Some payments went through without a verified unlock. Keep this receipt for support; reopening those traces retries delivery without paying again.</p>
                 )}
@@ -228,11 +240,17 @@ export function UnlockCart({ cart, dailyPassPriceRaw }: { cart: ReturnType<typeo
                     </Link>
                   </p>
                 )}
+                {walletCannotUnlock && (
+                  <div className="text-sm space-y-2" role="status">
+                    <p>Your wallet can&apos;t sign the authorization x402 payments need, so checkout is unavailable with it.</p>
+                    <button type="button" onClick={openModal} className="underline">Switch wallet</button>
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={start}
-                    disabled={running || ready.length === 0}
+                    disabled={running || ready.length === 0 || walletCannotUnlock}
                     className="flex-1 px-4 py-3 bg-primary text-primary-foreground rounded font-label-caps text-label-caps disabled:opacity-50"
                   >
                     {running ? "Checking out…" : address ? "Start checkout" : "Connect wallet"}

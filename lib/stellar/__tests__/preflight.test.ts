@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Market, Position } from "../generated/market-core";
 import { MAX_SETS } from "../generated/fpmm";
-import { FRIENDLY, describeError } from "../errors";
+import { describeError } from "../errors";
+import { messageFor } from "@/lib/errors/messages";
 import { preflightBuy, preflightRedeem, preflightSell, type PreflightInput } from "../preflight";
 
 const market = (overrides: Partial<Market> = {}): Market =>
@@ -132,14 +133,35 @@ describe("preflightRedeem", () => {
     ).toBe("unknown");
     expect(preflightRedeem({}).ok).toBe("unknown");
   });
+
+  it("blocks closed and finalizable redemption windows unless the race is confirmed", () => {
+    const finalMarket = market({ status: { tag: "Resolved", values: [{ tag: "Yes", values: undefined }] } });
+    const positionWithValue = position(1n);
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "closed", deadline: 10n, legacy: false },
+    })).toMatchObject({ ok: false, failures: [{ code: "RedemptionClosed" }] });
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "finalizable", deadline: 10n, legacy: false },
+    })).toMatchObject({ ok: false, failures: [{ code: "RedemptionClosing" }] });
+    expect(preflightRedeem({
+      market: finalMarket,
+      position: positionWithValue,
+      window: { phase: "finalizable", deadline: 10n, legacy: false },
+      allowFinalizableRace: true,
+    }).ok).toBe(true);
+  });
 });
 
 it("shares friendly text with simulation errors", () => {
   for (const [number, code] of [[2, "Paused"], [9, "MarketClosed"], [15, "MarketTooLarge"], [16, "NothingToRedeem"]] as const) {
-    expect(describeError(`Error(Contract, #${number})`).message).toBe(FRIENDLY[code]);
+    expect(describeError(`Error(Contract, #${number})`).message).toBe(messageFor(`contract.marketCore.${code}`));
   }
   expect(preflightBuy(validTrade(), "Yes", 0n)).toMatchObject({
     ok: false,
-    failures: [{ code: "InvalidAmount", message: FRIENDLY.InvalidAmount }],
+    failures: [{ code: "InvalidAmount", message: messageFor("contract.marketCore.InvalidAmount") }],
   });
 });

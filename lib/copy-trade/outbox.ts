@@ -3,19 +3,43 @@ import { ApiError, isAuthError } from "@/lib/api/client";
 import { CONTRACTS } from "@/lib/stellar/config";
 import { decodeInvoke, type TxCheck } from "@/lib/stellar/tx-lifecycle";
 
+export interface SignedBuySummary {
+  entrypoint: "buy" | "buy_v2";
+  minSharesOutRaw: string;
+  limitPriceBps?: number;
+  deadline?: string;
+}
+
 export interface CopyBuyExpectation {
   trader: string; onChainMarketId: string; outcome: "Yes" | "No"; collateralInRaw: string;
+  entrypoint?: "buy" | "buy_v2";
+  minSharesOutRaw?: string;
+  limitPriceBps?: number;
+  deadline?: string;
 }
+
+const BUY_ARITY = { buy: 5, buy_v2: 7 } as const;
+
 export function verifyCopyBuy(check: TxCheck, expect: CopyBuyExpectation): "match" | "mismatch" | "pending" | "failed" {
   if (check.kind === "not-found") return "pending";
   if (check.kind === "failed") return "failed";
   const invoke = decodeInvoke(check.envelope);
-  if (!invoke || invoke.contractId !== CONTRACTS.marketCore || invoke.fn !== "buy" || invoke.args.length !== 5) return "mismatch";
+  if (!invoke || invoke.contractId !== CONTRACTS.marketCore) return "mismatch";
+  if (invoke.fn !== "buy" && invoke.fn !== "buy_v2") return "mismatch";
+  if (invoke.args.length !== BUY_ARITY[invoke.fn]) return "mismatch";
+  if (expect.entrypoint && expect.entrypoint !== invoke.fn) return "mismatch";
   try {
-    const [trader, market, outcome, amount] = invoke.args.map((arg) => scValToNative(arg));
-    return trader === expect.trader && BigInt(market) === BigInt(expect.onChainMarketId) &&
-      Array.isArray(outcome) && outcome.length === 1 && outcome[0] === expect.outcome &&
-      BigInt(amount) === BigInt(expect.collateralInRaw) ? "match" : "mismatch";
+    const [trader, market, outcome, amount, minOut, limit, deadline] = invoke.args.map((arg) => scValToNative(arg));
+    if (trader !== expect.trader) return "mismatch";
+    if (BigInt(market) !== BigInt(expect.onChainMarketId)) return "mismatch";
+    if (!Array.isArray(outcome) || outcome.length !== 1 || outcome[0] !== expect.outcome) return "mismatch";
+    if (BigInt(amount) !== BigInt(expect.collateralInRaw)) return "mismatch";
+    if (expect.minSharesOutRaw !== undefined && BigInt(minOut) !== BigInt(expect.minSharesOutRaw)) return "mismatch";
+    if (invoke.fn === "buy_v2") {
+      if (expect.limitPriceBps !== undefined && Number(limit) !== expect.limitPriceBps) return "mismatch";
+      if (expect.deadline !== undefined && BigInt(deadline) !== BigInt(expect.deadline)) return "mismatch";
+    }
+    return "match";
   } catch { return "mismatch"; }
 }
 
@@ -28,6 +52,12 @@ export interface OutboxEntry {
   pausedSessionId?: string | null;
   needsSession?: boolean;
   dismissed?: boolean;
+  /** Signed buy summary recorded at sign time (verifier v2). */
+  entrypoint?: "buy" | "buy_v2";
+  minSharesOutRaw?: string;
+  limitPriceBps?: number;
+  deadline?: string;
+  verifier?: number;
 }
 export const RETENTION_MS = 26 * 60 * 60 * 1000;
 export const MAX_OUTBOX_ENTRIES = 50;
@@ -42,8 +72,18 @@ function validEntry(raw: unknown): raw is OutboxEntry {
     (r.outcome === "Yes" || r.outcome === "No") &&
     ["initiated", "signed", "confirming", "confirmed", "abandoned", "mismatch"].includes(r.state) &&
     (r.txHash === null || (typeof r.txHash === "string" && /^[a-f\d]{64}$/i.test(r.txHash))) &&
-    Number.isFinite(r.createdAt) && Number.isFinite(r.nextAttemptAt) && Number.isInteger(r.attempts) && r.attempts >= 0;
+    Number.isFinite(r.createdAt) && Number.isFinite(r.nextAttemptAt) && Number.isInteger(r.attempts) && r.attempts >= 0 &&
+    (r.entrypoint === undefined || r.entrypoint === "buy" || r.entrypoint === "buy_v2") &&
+    (r.minSharesOutRaw === undefined || (typeof r.minSharesOutRaw === "string" && /^\d+$/.test(r.minSharesOutRaw))) &&
+    (r.deadline === undefined || (typeof r.deadline === "string" && /^\d+$/.test(r.deadline))) &&
+    (r.limitPriceBps === undefined || (Number.isInteger(r.limitPriceBps) && r.limitPriceBps >= 0 && r.limitPriceBps <= 10000));
 }
+
+/** Re-queue false mismatches from older builds (pre-buy_v2 verifier). */
+const migrateStaleMismatch = (e: OutboxEntry): OutboxEntry =>
+  e.state === "mismatch" && (e.verifier ?? 1) < 2 && e.txHash && !e.dismissed
+    ? { ...e, state: "signed", nextAttemptAt: 0, verifier: 2, lastError: "Re-checking this trade with an updated verifier." }
+    : e;
 const EMPTY: readonly OutboxEntry[] = [];
 const memory = new Map<string, readonly OutboxEntry[]>();
 const listeners = new Set<() => void>();
@@ -52,15 +92,38 @@ const changed = () => listeners.forEach((fn) => fn());
 export const subscribeOutbox = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
 export const emptyOutbox = () => EMPTY;
 
+export const RECONCILE_LEASE_MS = 30_000;
+export const RECONCILE_LEASE_SETTLE_MS = 30;
+const RECONCILE_LOCK_PREFIX = "oracledesk-copy-reconcile:";
+
+let reconcileTabId: string | undefined;
+let reconcileSeq = 0;
+function nextReconcileToken(): string {
+  reconcileTabId ??= `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `${reconcileTabId}:${++reconcileSeq}:${Math.random().toString(36).slice(2)}`;
+}
+
+/** Reads directly from localStorage, bypassing the in-memory read cache. Returns null if storage is unavailable. */
+export function readOutboxFromStorage(address: string): OutboxEntry[] | null {
+  if (!address || typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(key(address));
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(validEntry)
+      .slice(-MAX_OUTBOX_ENTRIES)
+      .map((entry) => migrateStaleMismatch({ ...entry, txHash: entry.txHash?.toLowerCase() ?? null }));
+  } catch {
+    return null;
+  }
+}
+
 /** Returns a stable snapshot for useSyncExternalStore; storage is always optional. */
 export function readOutbox(address: string | null): readonly OutboxEntry[] {
   if (!address || typeof window === "undefined") return EMPTY;
   const cached = memory.get(address); if (cached) return cached;
-  let entries: OutboxEntry[] = [];
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(key(address)) ?? "[]");
-    if (Array.isArray(parsed)) entries = parsed.filter(validEntry).slice(-MAX_OUTBOX_ENTRIES).map((entry) => ({ ...entry, txHash: entry.txHash?.toLowerCase() ?? null }));
-  } catch { /* blocked, full or malformed storage falls back to this tab's memory */ }
+  const entries = readOutboxFromStorage(address) ?? [];
   memory.set(address, entries);
   return entries;
 }
@@ -77,8 +140,27 @@ export function writeOutbox(address: string, entries: readonly OutboxEntry[]): b
   changed();
   return persisted;
 }
+
+/**
+ * Performs a fresh read-modify-write against localStorage so concurrent tabs
+ * updating different entries never clobber each other with a stale memory cache.
+ * Falls back to the in-memory snapshot only when localStorage is unavailable.
+ */
+export function mutateOutbox(address: string, mutator: (current: OutboxEntry[]) => OutboxEntry[]): boolean {
+  const fresh = readOutboxFromStorage(address);
+  const base = fresh ?? [...(memory.get(address) ?? [])];
+  return writeOutbox(address, mutator(base));
+}
+
+export function appendOutboxEntry(address: string, entry: OutboxEntry): boolean {
+  return mutateOutbox(address, (entries) => {
+    if (entries.some((e) => e.copyTradeId === entry.copyTradeId)) return entries;
+    return [...entries, { ...entry, txHash: entry.txHash?.toLowerCase() ?? null }];
+  });
+}
+
 export function updateOutbox(address: string, id: string, patch: Partial<OutboxEntry>) {
-  return writeOutbox(address, readOutbox(address).map((entry) => {
+  return mutateOutbox(address, (entries) => entries.map((entry) => {
     if (entry.copyTradeId !== id) return entry;
     if (isTerminal(entry) && patch.state && patch.state !== entry.state) return entry;
     // A backend confirm overwrites the hash. Once chosen, never substitute a
@@ -89,6 +171,116 @@ export function updateOutbox(address: string, id: string, patch: Partial<OutboxE
 }
 /** Refresh local snapshots when another tab writes; same-hash confirms are idempotent. */
 export function refreshOutbox(address: string) { memory.delete(address); changed(); }
+
+interface ReconcileLease {
+  token: string;
+  expiresAt: number;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Acquires a non-blocking cross-tab claim for reconciling one copy-trade entry.
+ * Uses Web Locks (`ifAvailable: true`) when present, and a hardened localStorage
+ * lease (unique token + settle re-read) otherwise. Returns `{ ran: false }` when
+ * another tab already holds the claim.
+ */
+export async function withCopyTradeReconcileClaim<T>(
+  address: string,
+  copyTradeId: string,
+  fn: () => Promise<T>,
+): Promise<{ ran: true; value: T } | { ran: false }> {
+  const lockName = `${RECONCILE_LOCK_PREFIX}${address}:${copyTradeId}`;
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks;
+  if (locks) {
+    return locks.request(lockName, { mode: "exclusive", ifAvailable: true }, async (lock) => {
+      if (!lock) return { ran: false as const };
+      const value = await fn();
+      return { ran: true as const, value };
+    });
+  }
+
+  // Fallback: hardened localStorage lease with unique token + settle verification.
+  const storage = typeof window !== "undefined" ? (() => { try { return window.localStorage; } catch { return null; } })() : null;
+  if (!storage) {
+    const value = await fn();
+    return { ran: true, value };
+  }
+
+  const leaseKey = `oracledesk_copy_reconcile_lease:${address}:${copyTradeId}`;
+  const readLease = (): ReconcileLease | null => {
+    try {
+      const raw = storage.getItem(leaseKey);
+      return raw ? (JSON.parse(raw) as ReconcileLease) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const existing = readLease();
+  if (existing && existing.expiresAt > Date.now()) {
+    return { ran: false };
+  }
+
+  const token = nextReconcileToken();
+  const lease: ReconcileLease = { token, expiresAt: Date.now() + RECONCILE_LEASE_MS };
+  try {
+    storage.setItem(leaseKey, JSON.stringify(lease));
+  } catch {
+    return { ran: false };
+  }
+
+  await sleepMs(RECONCILE_LEASE_SETTLE_MS);
+  const confirmed = readLease();
+  if (!confirmed || confirmed.token !== token || confirmed.expiresAt <= Date.now()) {
+    return { ran: false };
+  }
+
+  try {
+    const value = await fn();
+    return { ran: true, value };
+  } finally {
+    if (readLease()?.token === token) {
+      try { storage.removeItem(leaseKey); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Reconciles a single outbox entry under the cross-tab claim, re-reading fresh
+ * state from localStorage inside the claim so a tab never duplicates a confirm
+ * completed by a peer.
+ */
+export async function reconcileOutboxEntryCrossTab(
+  address: string,
+  copyTradeId: string,
+  deps: ReconcileDeps,
+  opts?: { forceImmediate?: boolean },
+): Promise<{ claimed: boolean; entry?: OutboxEntry }> {
+  const result = await withCopyTradeReconcileClaim(address, copyTradeId, async () => {
+    const freshList = readOutboxFromStorage(address) ?? [...readOutbox(address)];
+    const current = freshList.find((e) => e.copyTradeId === copyTradeId);
+    if (!current || isTerminal(current) || current.dismissed) return current;
+
+    const resume = current.needsSession && deps.sessionId && current.pausedSessionId !== deps.sessionId;
+    const candidate = resume || opts?.forceImmediate ? { ...current, nextAttemptAt: 0 } : current;
+    if (candidate.txHash && !candidate.needsSession && candidate.nextAttemptAt <= deps.now()) {
+      updateOutbox(address, copyTradeId, { state: "confirming" });
+    }
+    const next = await reconcileEntry(candidate, address, deps);
+    if (next !== candidate) {
+      const latest = (readOutboxFromStorage(address) ?? [...readOutbox(address)]).find((e) => e.copyTradeId === copyTradeId);
+      if (latest && !latest.dismissed && latest.txHash === current.txHash) {
+        updateOutbox(address, copyTradeId, next);
+      }
+    }
+    return next;
+  });
+
+  return result.ran ? { claimed: true, entry: result.value } : { claimed: false };
+}
 
 export interface ReconcileDeps {
   now: () => number;

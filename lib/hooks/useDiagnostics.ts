@@ -10,6 +10,7 @@ import { useRealtimeBatch } from "@/lib/realtime/RealtimeProvider";
 import { rpcServer } from "@/lib/stellar/clients";
 import { describeError, UserFacingError } from "@/lib/stellar/errors";
 import type { MarketStatus as ChainStatus } from "@/lib/stellar/generated/market-core";
+import type { DriftClass } from "@/lib/admin/drift";
 
 export interface CountCheck {
   label: string;
@@ -24,6 +25,7 @@ export interface MarketDiff {
   onChainId: string;
   backendId: string | null;
   kind: MarketDiffKind;
+  driftClass?: DriftClass;
   chainValue?: string;
   backendValue?: string;
   deltaBps?: number;
@@ -49,6 +51,13 @@ export function compareStatus(chain: ChainStatus, backend: BackendStatus): boole
   if (chain.tag === "Open") return backend === "ACTIVE" || backend === "RESOLVING";
   if (chain.tag === "Resolved") return backend === "RESOLVED";
   return backend === "CANCELLED";
+}
+
+function statusDriftClass(chain: ChainStatus, backend: BackendStatus): DriftClass {
+  const final = backend === "RESOLVED" || backend === "CANCELLED";
+  if (chain.tag === "Resolved") return final ? "STATUS_REGRESSION" : "MISSED_RESOLUTION";
+  if (chain.tag === "Void") return final ? "STATUS_REGRESSION" : "MISSED_VOID";
+  return final ? "STATUS_REGRESSION" : "CLOSED_BUT_ACTIVE";
 }
 
 export function priceDeltaBps(chainYesBps: number, backendProb: number | null | undefined): number | null {
@@ -217,6 +226,7 @@ export function useMarketSample(opts: MarketSampleOptions): UseQueryResult<Marke
             onChainId: market.onChainMarketId,
             backendId: market.id,
             kind: "missing-chain",
+            driftClass: "NOT_FOUND_ON_CHAIN",
             backendValue: market.status,
             chainValue: "id ≥ market_count()",
           });
@@ -242,6 +252,7 @@ export function useMarketSample(opts: MarketSampleOptions): UseQueryResult<Marke
               onChainId,
               backendId: backendMarket?.id ?? null,
               kind: "missing-chain",
+            driftClass: "NOT_FOUND_ON_CHAIN",
               chainValue: described.code ?? described.message,
             });
             continue;
@@ -263,6 +274,7 @@ export function useMarketSample(opts: MarketSampleOptions): UseQueryResult<Marke
             onChainId,
             backendId: backendMarket.id,
             kind: "status",
+            driftClass: statusDriftClass(view.market.status, backendMarket.status),
             chainValue: CHAIN_STATUS_LABEL(view.market.status),
             backendValue: backendMarket.status,
           });
@@ -274,6 +286,7 @@ export function useMarketSample(opts: MarketSampleOptions): UseQueryResult<Marke
             onChainId,
             backendId: backendMarket.id,
             kind: "price",
+            driftClass: "PRICE_STALE",
             chainValue: `${view.yesBps} bps`,
             backendValue: `${Math.round(backendProb * 10_000)} bps`,
             deltaBps: delta,
@@ -359,4 +372,53 @@ export function useDocumentVisible(): boolean {
     return () => document.removeEventListener("visibilitychange", update);
   }, []);
   return visible;
+}
+
+export type ReliabilityStatus = "operational" | "degraded" | "down" | "unknown";
+
+export interface ReliabilityInput {
+  rpcMs: number | null;
+  backendMs: number | null;
+  latestLedger: number | null;
+  indexerLedger: number | null;
+  checks: CountCheck[];
+  isLoading?: boolean;
+}
+
+export interface ReliabilityResult {
+  status: ReliabilityStatus;
+  rows: Array<{ label: string; value: string }>;
+}
+
+const RPC_DEGRADED_MS = 2_000;
+const INDEXER_DEGRADED_LAG = 20;
+
+/** Derive a status and measured rows from diagnostics. Never invents values. */
+export function deriveReliability(input: ReliabilityInput): ReliabilityResult {
+  const { rpcMs, backendMs, latestLedger, indexerLedger, checks, isLoading } = input;
+  const lag =
+    latestLedger !== null && indexerLedger !== null ? latestLedger - indexerLedger : null;
+  const anyCheckFail = checks.some((c) => !c.ok && c.chain !== null && c.backend !== null);
+
+  let status: ReliabilityStatus;
+  if (isLoading) status = "unknown";
+  else if (rpcMs === null) status = "down";
+  else if (rpcMs > RPC_DEGRADED_MS || (lag !== null && lag > INDEXER_DEGRADED_LAG) || anyCheckFail)
+    status = "degraded";
+  else status = "operational";
+
+  const rows = [
+    { label: "RPC Latency", value: rpcMs === null ? "—" : `${rpcMs} ms` },
+    { label: "Backend Latency", value: backendMs === null ? "—" : `${backendMs} ms` },
+    { label: "Latest Ledger", value: latestLedger === null ? "—" : String(latestLedger) },
+    { label: "Indexer Lag", value: lag === null ? "—" : `${lag} ledgers` },
+    {
+      label: "Count Checks",
+      value:
+        checks.length === 0
+          ? "—"
+          : `${checks.filter((c) => c.ok).length}/${checks.length} passing`,
+    },
+  ];
+  return { status, rows };
 }

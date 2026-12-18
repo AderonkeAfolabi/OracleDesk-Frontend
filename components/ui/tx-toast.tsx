@@ -7,6 +7,8 @@ import { explorerTx } from "@/lib/stellar/config";
 import { formatUsdc } from "@/lib/stellar/units";
 import { useTxTracker, type TrackedTx } from "@/lib/stellar/tx-tracker";
 import { unlockDailyPass } from "@/lib/api/traces";
+import { reportError } from "@/lib/observability/report";
+import { parseRouteTxHash, routes } from "@/lib/routes";
 
 export function TxToastContainer() {
   const { list, dismiss } = useTxTracker();
@@ -39,6 +41,8 @@ export function TxToastContainer() {
       await unlockDailyPass(tx.followUp.traceId, tx.hash, tx.followUp.amountRaw);
       setUnlockSuccess((prev) => ({ ...prev, [tx.hash]: true }));
     } catch (err: unknown) {
+      // The pass was paid for but not activated: report the loss-in-waiting.
+      reportError(err, { feature: "premium", extra: { txHash: tx.hash } });
       setUnlockError((prev) => ({
         ...prev,
         [tx.hash]: err instanceof Error ? err.message : "Failed to activate pass",
@@ -50,7 +54,7 @@ export function TxToastContainer() {
 
   return (
     <aside
-      className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 pointer-events-none"
+      className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 pointer-events-none"
       role="status"
       aria-live="polite"
       aria-label="Transaction Notifications"
@@ -165,14 +169,19 @@ export function TxToastContainer() {
               )}
 
               <div className="flex items-center gap-3 pt-1 text-[10px] font-label-caps">
-                <Link
-                  href={`/tx?hash=${tx.hash}`}
-                  className="text-primary hover:underline font-bold"
-                >
-                  Details
-                </Link>
+                {(() => {
+                  const parsedHash = parseRouteTxHash(tx.hash);
+                  return parsedHash ? (
+                    <Link
+                      href={routes.tx(parsedHash)}
+                      className="text-primary hover:underline font-bold"
+                    >
+                      Details
+                    </Link>
+                  ) : null;
+                })()}
                 <a
-                  href={explorerTx(tx.hash)}
+                  href={explorerTx(tx.hash) ?? undefined}
                   target="_blank"
                   rel="noreferrer"
                   className="text-on-surface-variant hover:text-on-surface hover:underline"

@@ -1,20 +1,31 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
   BPS,
+  BUNDLE_UNIT,
+  formatAmount,
   bpsToPercent,
   formatUsdc,
   maxIn,
   minOut,
   parseUsdc,
+  parseAmount,
   shareOf,
   shortAddress,
   tryParseUsdc,
+  setActiveCollateralUnit,
   USDC_UNIT,
+  XLM_UNIT,
+  formatXlm,
+  mulDivFloor,
+  mulDivCeil,
 } from "../units";
+import { BPS as FPMM_BPS, calcBuy, priceYesBps } from "../generated/fpmm";
 import { usdcStringArb } from "./arbitraries";
 
 describe("parseUsdc / formatUsdc", () => {
+  afterEach(() => setActiveCollateralUnit(BUNDLE_UNIT));
+
   it("uses 7 decimals", () => {
     expect(USDC_UNIT).toBe(10_000_000n);
     expect(parseUsdc("1")).toBe(10_000_000n);
@@ -58,6 +69,29 @@ describe("parseUsdc / formatUsdc", () => {
     expect(formatUsdc(12_345_678n, { maxDecimals: 0 })).toBe("1"); // maxDecimals 0 drops fraction
     expect(formatUsdc(12_000_000n, { minDecimals: 4 })).toBe("1.2000"); // minDecimals larger than available pads
     expect(formatUsdc(-12_345_678_900_000n, { grouping: true, maxDecimals: 2, minDecimals: 2 })).toBe("-1,234,567.89");
+  });
+
+  it("parses and formats amounts with explicit decimal scales", () => {
+    const sixDecimals = { decimals: 6, symbol: "USD" };
+    expect(parseAmount("10", sixDecimals)).toBe(10_000_000n);
+    expect(formatAmount(10_000_000n, sixDecimals, { minDecimals: 2, maxDecimals: 2 })).toBe("10.00");
+    expect(parseAmount("1", { decimals: 0, symbol: "TOKEN" })).toBe(1n);
+    expect(formatAmount(1n, { decimals: 0, symbol: "TOKEN" }, { minDecimals: 7 })).toBe("1");
+    expect(parseAmount("1.000000000000000001", { decimals: 18, symbol: "TOKEN" })).toBe(1_000_000_000_000_000_001n);
+  });
+
+  it("round-trips explicit scales and binds legacy helpers to the active unit", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 18 }), fc.bigInt({ min: 0n, max: 10n ** 28n }), (decimals, raw) => {
+        const unit = { decimals, symbol: "TOKEN" };
+        expect(parseAmount(formatAmount(raw, unit), unit)).toBe(raw);
+      }),
+      { numRuns: 200 },
+    );
+
+    setActiveCollateralUnit({ decimals: 6, symbol: "USD" });
+    expect(parseUsdc("10")).toBe(10_000_000n);
+    expect(formatUsdc(10_000_000n, { minDecimals: 2 })).toBe("10.00");
   });
 });
 

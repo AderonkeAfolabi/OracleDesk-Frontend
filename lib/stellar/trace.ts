@@ -1,4 +1,5 @@
-import { IPFS_GATEWAYS, IPFS_MAX_TRACE_BYTES } from "./config";
+import { parseCid as parseValidCid } from "@/lib/validation/ids";
+import { IPFS_GATEWAYS, IPFS_MAX_TRACE_BYTES, IPFS_TRUSTLESS_GATEWAYS } from "./config";
 import type { TraceWorkerRequest, TraceWorkerResponse, WorkerCheck } from "./trace.worker";
 import { gatewayUrl, normalizeHash, raceGateways, type RaceOptions, type RaceProgress, type TraceCheck } from "./trace-core";
 
@@ -21,13 +22,14 @@ export async function verifyTraceHash(content: Uint8Array, expectedHash: string)
   return /^[0-9a-f]{64}$/.test(normalized) && (await sha256Hex(content)) === normalized;
 }
 
-/** Gateway URL for a CID; accepts bare CIDs and ipfs:// URIs. */
-export function ipfsUrl(cid: string, gateway: string = IPFS_GATEWAYS[0]): string {
-  return gatewayUrl(cid, gateway);
+/** Gateway URL for a valid CID, or null when the value is not a CID. */
+export function ipfsUrl(cid: string, gateway: string = IPFS_GATEWAYS[0]): string | null {
+  const parsed = parseValidCid(cid);
+  return parsed ? gatewayUrl(parsed, gateway) : null;
 }
 
 export type TraceFetchOptions = Partial<
-  Pick<RaceOptions, "gateways" | "maxBytes" | "timeoutMs" | "staggerMs" | "signal" | "fetchImpl" | "onProgress">
+  Pick<RaceOptions, "gateways" | "maxBytes" | "timeoutMs" | "staggerMs" | "signal" | "fetchImpl" | "onProgress" | "acquire">
 >;
 
 /**
@@ -35,6 +37,7 @@ export type TraceFetchOptions = Partial<
  * on-chain hash. Results carry per-gateway attempts and the CID check.
  */
 export async function fetchAndVerifyTraceWith(cid: string, onChainHash: string, opts: TraceFetchOptions = {}): Promise<TraceCheck> {
+  if (!parseValidCid(cid)) return { status: "unavailable", reason: "Invalid CID on-chain" };
   const { check } = await raceGateways({
     cid,
     onChainHash,
@@ -45,8 +48,26 @@ export async function fetchAndVerifyTraceWith(cid: string, onChainHash: string, 
     signal: opts.signal,
     fetchImpl: opts.fetchImpl,
     onProgress: opts.onProgress,
+    acquire: opts.acquire,
   });
   return check;
+}
+
+const inflight = new Map<string, Promise<TraceCheck>>();
+let traceCache: ReturnType<typeof openTraceCache> | null = null;
+
+function getTraceCache() {
+  if (!traceCache) {
+    traceCache = openTraceCache({
+      budgetBytes: 25 * 1024 * 1024,
+      maxEntryBytes: 8 * 1024 * 1024,
+      enabled: () => {
+        if (typeof window === "undefined") return false;
+        return window.localStorage.getItem("oracledesk:trace-cache:enabled") !== "false";
+      },
+    });
+  }
+  return traceCache;
 }
 
 /**
@@ -63,6 +84,9 @@ export function fetchAndVerifyTrace(cid: string, onChainHash: string, fetchImpl:
 export interface WorkerVerifyOptions {
   signal?: AbortSignal;
   onProgress?: (progress: Pick<RaceProgress, "received" | "total">) => void;
+  acquire?: RaceOptions["acquire"];
+  perGatewayLimit?: number;
+  perGatewayRate?: number;
 }
 
 interface PendingJob {
@@ -71,6 +95,7 @@ interface PendingJob {
   cid: string;
   onChainHash: string;
   signal?: AbortSignal;
+  acquire?: RaceOptions["acquire"];
 }
 
 let worker: Worker | null = null;
@@ -92,7 +117,11 @@ function rebuildCheck(message: Extract<TraceWorkerResponse, { type: "result" }>)
 function settleAllInThread() {
   for (const [id, job] of pendingJobs) {
     pendingJobs.delete(id);
-    void fetchAndVerifyTraceWith(job.cid, job.onChainHash, { signal: job.signal, onProgress: job.onProgress }).then(job.resolve);
+    void fetchAndVerifyTraceWith(job.cid, job.onChainHash, {
+      signal: job.signal,
+      onProgress: job.onProgress,
+      acquire: job.acquire,
+    }).then(job.resolve);
   }
 }
 
@@ -139,7 +168,13 @@ function getWorker(): Worker | null {
  */
 export function verifyTraceInWorker(cid: string, onChainHash: string, opts: WorkerVerifyOptions = {}): Promise<TraceCheck> {
   const target = getWorker();
-  if (!target) return fetchAndVerifyTraceWith(cid, onChainHash, { signal: opts.signal, onProgress: opts.onProgress });
+  if (!target) {
+    return fetchAndVerifyTraceWith(cid, onChainHash, {
+      signal: opts.signal,
+      onProgress: opts.onProgress,
+      acquire: opts.acquire,
+    });
+  }
   if (opts.signal?.aborted) return Promise.resolve({ status: "unavailable", reason: "Cancelled" });
 
   const id = String(++nextJobId);
@@ -154,19 +189,44 @@ export function verifyTraceInWorker(cid: string, onChainHash: string, opts: Work
       onChainHash,
       signal: opts.signal,
       onProgress: opts.onProgress,
+      acquire: opts.acquire,
       resolve: (check) => {
         opts.signal?.removeEventListener("abort", cancel);
         resolve(check);
       },
     });
     opts.signal?.addEventListener("abort", cancel, { once: true });
+    const maxFileBytes = IPFS_MAX_TRACE_BYTES;
+    const carLimits = {
+      maxFileBytes,
+      maxCarBytes: Math.floor(1.25 * maxFileBytes) + 64 * 1024,
+      maxBlocks: 4096,
+      maxBlockBytes: 1024 * 1024 + 1024,
+      maxDepth: 8,
+    };
+    const combinedGateways = [
+      ...IPFS_TRUSTLESS_GATEWAYS,
+      ...IPFS_GATEWAYS.filter((g) => !IPFS_TRUSTLESS_GATEWAYS.includes(g)),
+    ];
     target.postMessage({
       type: "verify",
       id,
       cid,
       expectedHash: onChainHash,
-      gateways: [...IPFS_GATEWAYS],
+      gateways: combinedGateways,
       maxBytes: IPFS_MAX_TRACE_BYTES,
+      carLimits,
+      perGatewayLimit: opts.perGatewayLimit,
+      perGatewayRate: opts.perGatewayRate,
     } satisfies TraceWorkerRequest);
   });
+}
+
+function normalizedHash(hash: string) {
+  return normalizeHash(hash);
+}
+
+function looksLikeJson(bytes: Uint8Array) {
+  const text = new TextDecoder().decode(bytes).trim();
+  return text.startsWith("{") || text.startsWith("[");
 }

@@ -9,14 +9,21 @@ import { broadcastWalletDisconnect, createCrossTabSync } from "@/lib/api/cross-t
 import { safeReturnTo } from "@/lib/navigation";
 import { NETWORK_PASSPHRASE } from "./config";
 import { describeError, UserFacingError } from "./errors";
+import { addBreadcrumb, reportError } from "@/lib/observability/report";
+import { normalizeWalletModule, track } from "@/lib/observability/analytics";
 import type { Signer } from "./clients";
 import { loadStellarWalletsKit, type WalletKitAdapter } from "./wallet-kit-adapter";
 import { WalletInterpreter } from "./wallet-interpreter";
 import { viewOf } from "./wallet-machine";
 import { TransactionTrackerProvider } from "./tx-tracker";
+import { StepUpDialog } from "@/components/auth/step-up-dialog";
 import { storedPushWallet, unsubscribe as unsubscribePush } from "@/lib/notifications/push";
 import { LedgerInvalidator } from "./ledger-invalidation";
+import { refreshMarketListHead } from "@/lib/realtime/market-list-sync";
+import { getIndex, saveIndex, seedIndex, sortAndDedupeMarketIds } from "./wallet-market-index";
+import { integrityMonitor, registerQueryInvalidator } from "./integrity-monitor";
 import { getStoredSessionId, onAuthInvalid, onAuthSessionChanged } from "@/lib/api/client";
+import { startRefreshScheduler } from "@/lib/api/refresh-scheduler";
 import { UserScopeContext, UserScopeStore } from "@/lib/query/scope";
 import { WalletNetworkStore, type WalletNetwork } from "./wallet-network";
 import type { RpcNetworkState } from "./network-check";
@@ -88,6 +95,8 @@ export interface WalletSessionValue {
   isAuthenticated: boolean;
   isConnecting: boolean;
   error: string | null;
+  authStep?: "challenge" | "pow" | "sign" | "verify";
+  powProgress?: number;
 }
 
 export interface WalletMetaValue {
@@ -110,6 +119,30 @@ const ActionsContext = createContext<WalletActionsValue | null>(null);
 const MetaContext = createContext<WalletMetaValue | null>(null);
 
 const OUTSIDE_PROVIDER = "must be used inside <WalletProvider>";
+
+/* ------------------------------------------------------------------ *
+ * Funnel analytics (issue #125). Emitted from state transitions, not
+ * button clicks, and never with an address: only the wallet module id
+ * (normalised to a fixed list) and a fresh/restore flag.
+ * ------------------------------------------------------------------ */
+
+/** Set when the user explicitly opened the kit; consumed by the next connect. */
+let connectInitiated = false;
+/** Addresses already reported as connected in this tab (silent restores). */
+const reportedConnects = new Set<string>();
+/** Mirrors the connected address for closures created before the render. */
+let currentAddress: string | null = null;
+
+function emitConnected(address: string, walletModule: string | null): void {
+  const fresh = connectInitiated;
+  connectInitiated = false;
+  if (!fresh && reportedConnects.has(address)) return; // one restore event per address per tab
+  reportedConnects.add(address);
+  track("wallet_connected", { walletModule: normalizeWalletModule(walletModule), fresh });
+}
+
+/** `state` changes are coarse (match/mismatch/unknown) and never carry an address. */
+let lastNetworkStatus: "match" | "mismatch" | "unknown" | null = null;
 
 /** The connected account. Changes only when the account changes. */
 export function useWalletAddress(): WalletIdentityValue {
@@ -215,16 +248,48 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
           if (SESSION_MODE === "cookie") void logout().catch(() => {});
           else clearAuthSession();
         },
-        signIn: async (address, sign, isCurrent) => {
-          const session = await signInWithWallet(address, async (xdr, networkPassphrase) => {
-            const { signedTxXdr } = await sign(xdr, { networkPassphrase, address });
-            return signedTxXdr;
-          }, isCurrent);
-          return session.walletAddress;
+        signIn: async (address, sign, isCurrent, opts) => {
+          track("signin_started", {});
+          try {
+            const session = await signInWithWallet(
+              address,
+              async (xdr, networkPassphrase) => {
+                const { signedTxXdr } = await sign(xdr, { networkPassphrase, address });
+                return signedTxXdr;
+              },
+              isCurrent,
+              {
+                signal: opts?.signal,
+                onPow: (p) => {
+                  opts?.onProgress?.({ step: "pow", powProgress: p.estimatedProgress });
+                },
+                onStep: (step) => {
+                  opts?.onProgress?.({ step });
+                },
+              },
+            );
+            track("signin_completed", { outcome: "success" });
+            return session.walletAddress;
+          } catch (error) {
+            reportError(error, { feature: "connect" });
+            track("signin_completed", { outcome: describeError(error).kind });
+            throw error;
+          }
         },
         purgeStellarQueries: () => queryClient.removeQueries({ queryKey: ["stellar"] }),
         navigate: (to) => routerRef.current.replace(to),
-        describe: (err) => describeError(err),
+        describe: (err) => {
+          const described = describeError(err);
+          // A cancelled prompt is a choice, not a failure; everything the
+          // wallet machine shows the user is worth capturing otherwise.
+          if (described.kind === "rejected") addBreadcrumb("wallet", "prompt rejected");
+          else reportError(err, { feature: "connect" });
+          // Only failures before a wallet is connected belong to the connect funnel.
+          if (!currentAddress) {
+            track("wallet_connect_failed", { kind: described.kind });
+          }
+          return described;
+        },
         broadcastDisconnect: broadcastWalletDisconnect,
       }),
   );
@@ -259,6 +324,9 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
   // Starts the kit, restores a session the kit persisted (never redirects or
   // prompts), and tears the kit subscriptions down on unmount.
   useEffect(() => interpreter.start(), [interpreter]);
+
+  // Issue #269: refresh the bearer token before it expires, from one tab.
+  useEffect(() => startRefreshScheduler(), []);
 
   // In cookie mode the server is the source of truth for the session wallet:
   // migrate a legacy localStorage token once, then ask GET /auth/session.
@@ -301,15 +369,34 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
 
   const [selectedWalletId, setSelectedWalletId] = useState<string | null>(null);
   useEffect(() => {
+    currentAddress = address;
     if (!address) return;
     let live = true;
     kitLoader()
-      .then((kit) => live && setSelectedWalletId(kit.selectedModuleId?.() ?? null))
+      .then((kit) => {
+        if (!live) return;
+        const id = kit.selectedModuleId?.() ?? null;
+        setSelectedWalletId(id);
+        // Connect funnel: one event per connection, module id normalised.
+        emitConnected(address, id);
+      })
       .catch(() => {});
     return () => {
       live = false;
     };
   }, [address, kitLoader]);
+
+  // Wallet network consistency, once per status change while connected.
+  useEffect(() => {
+    if (!address) {
+      lastNetworkStatus = null;
+      return;
+    }
+    const status = networkSnapshot.walletNetwork.state;
+    if (status === lastNetworkStatus) return;
+    lastNetworkStatus = status;
+    track("wallet_network_checked", { status });
+  }, [address, networkSnapshot.walletNetwork.state]);
 
   // Push notifications are per-origin, not per-wallet: when the wallet
   // disconnects or switches, drop the previous wallet's subscription so its
@@ -324,9 +411,51 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
     const invalidator = new LedgerInvalidator({
       queryClient,
       getUserAddress: () => address,
+      onMarketListChanged: () => {
+        void refreshMarketListHead(queryClient);
+      },
     });
+    if (address) {
+      invalidator.onDecodedEvents(async (events, ledger, gap) => {
+        if (gap) {
+          void seedIndex(address).catch(() => {});
+          return;
+        }
+        let added = false;
+        const current = await getIndex(address);
+        const set = new Set<string>(current?.marketIds ?? []);
+        for (const ev of events) {
+          if (ev.kind === "Trade" && ev.trader === address) {
+            set.add(ev.marketId.toString());
+            added = true;
+          } else if (ev.kind === "MarketCreated" && ev.creator === address) {
+            set.add(ev.marketId.toString());
+            added = true;
+          }
+        }
+        if (current && (added || ledger > current.processedToLedger)) {
+          await saveIndex({
+            ...current,
+            marketIds: sortAndDedupeMarketIds([...set]),
+            processedToLedger: Math.max(current.processedToLedger, ledger),
+          });
+        }
+      });
+    }
     return invalidator.start();
   }, [queryClient, address]);
+
+  // Live contract integrity monitor on ledger ticks and contract upgrade events
+  useEffect(() => {
+    const unregister = registerQueryInvalidator(() => {
+      void queryClient.invalidateQueries({ queryKey: ["stellar"] });
+    });
+    const stopMonitor = integrityMonitor.start();
+    return () => {
+      unregister();
+      stopMonitor();
+    };
+  }, [queryClient]);
 
   const signer = useMemo<Signer | null>(() => {
     if (!address) return null;
@@ -343,7 +472,12 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
   // their identities can stay stable for the lifetime of the provider.
   const actions = useMemo<WalletActionsValue>(
     () => ({
-      openModal: (opts) => { networkStore.resetConfirmation(); return interpreter.openModal(safeReturnTo(opts?.returnTo)); },
+      openModal: (opts) => {
+        networkStore.resetConfirmation();
+        connectInitiated = true;
+        track("wallet_modal_opened", {});
+        return interpreter.openModal(safeReturnTo(opts?.returnTo));
+      },
       ensureSession: () => interpreter.ensureSession(),
       withSession: async (fn, why) => {
         if (!(await interpreter.ensureSession())) {
@@ -382,8 +516,14 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
     [networkSnapshot, networkStore],
   );
   const session = useMemo<WalletSessionValue>(
-    () => ({ isAuthenticated: view.isAuthenticated, isConnecting: view.isConnecting, error: view.error }),
-    [view.isAuthenticated, view.isConnecting, view.error],
+    () => ({
+      isAuthenticated: view.isAuthenticated,
+      isConnecting: view.isConnecting,
+      error: view.error,
+      authStep: view.authStep,
+      powProgress: view.powProgress,
+    }),
+    [view.isAuthenticated, view.isConnecting, view.error, view.authStep, view.powProgress],
   );
   const meta = useMemo<WalletMetaValue>(
     () => ({ selectedWalletId: address ? selectedWalletId : null }),
@@ -399,7 +539,10 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
             <SessionContext.Provider value={session}>
               <SignerContext.Provider value={signer}>
                 <MetaContext.Provider value={meta}>
-                  <TransactionTrackerProvider>{children}</TransactionTrackerProvider>
+                  <TransactionTrackerProvider>
+                    <StepUpDialog />
+                    {children}
+                  </TransactionTrackerProvider>
                 </MetaContext.Provider>
               </SignerContext.Provider>
             </SessionContext.Provider>

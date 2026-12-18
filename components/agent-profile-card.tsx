@@ -4,6 +4,7 @@ import { Icon, type IconName } from "@/components/ui/icon";
 import React from "react";
 import Link from "next/link";
 import { AgentProfile } from "@/lib/services/agent-profile";
+import { parseAgentAddress, parseBackendMarketId, routes } from "@/lib/routes";
 
 interface AgentProfileCardProps {
   profile: AgentProfile;
@@ -108,7 +109,7 @@ export function AgentProfileCard({ profile }: AgentProfileCardProps) {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
           })}
-          <span className="text-on-surface-variant text-sm ml-2">USDC</span>
+          <span className="text-on-surface-variant text-sm ms-2">USDC</span>
         </div>
       </div>
 
@@ -120,12 +121,17 @@ export function AgentProfileCard({ profile }: AgentProfileCardProps) {
               <Icon name="history" />
               Recent Reasoning Traces
             </span>
-            <Link
-              href={`/agent/${encodeURIComponent(profile.agentAddress)}/traces`}
-              className="text-primary text-xs hover:underline"
-            >
-              View All
-            </Link>
+            {(() => {
+              const parsedAgent = parseAgentAddress(profile.agentAddress) ?? parseBackendMarketId(profile.agentAddress);
+              return parsedAgent ? (
+                <Link
+                  href={routes.agent(parsedAgent)}
+                  className="text-primary text-xs hover:underline"
+                >
+                  View All
+                </Link>
+              ) : null;
+            })()}
           </h3>
 
           <div className="space-y-3">
@@ -139,7 +145,7 @@ export function AgentProfileCard({ profile }: AgentProfileCardProps) {
                     {new Date(trace.createdAt).toLocaleDateString()}
                   </p>
                 </div>
-                <div className="text-right">
+                <div className="text-end">
                   <div className="font-data-mono text-on-surface text-sm font-bold">
                     {(trace.probabilityEstimate * 100).toFixed(1)}%
                   </div>

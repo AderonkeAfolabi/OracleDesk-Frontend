@@ -1,209 +1,204 @@
 "use client";
 import { Icon } from "@/components/ui/icon";
 
+import Link from "next/link";
+import { parseOnChainMarketId, parseRouteTxHash, routes } from "@/lib/routes";
+import { PositionActions } from "@/components/portfolio/position-actions";
+import { useTranslations } from "@/lib/i18n/provider";
+import { LiveRegion } from "@/components/ui/live-region";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { usePortfolio, usePositions } from "@/lib/hooks/usePortfolio";
 import { useAddressPositions, useMyPositions } from "@/lib/hooks/useMyPositions";
+import { reconcileIndex } from "@/lib/stellar/wallet-market-index";
 import { useViewedAddress } from "@/lib/hooks/useViewedAddress";
 import {
-  floatUsdcToRaw,
   formatBps,
   formatProbability,
   formatSignedUsdc,
   formatUsdcDisplay,
   ratioBps,
 } from "@/lib/format/money";
+import { pickRaw, sumRaw } from "@/lib/format/raw";
 import { useTreasuryValuation } from "@/lib/portfolio/useValuation";
 import { formatUsdc, shortAddress } from "@/lib/stellar/units";
+import { validateWatchAddress } from "@/lib/stellar/identity";
+import { useFormErrors, ErrorSummary, Field, FieldError, FormStatus } from "@/components/ui/form-errors";
 import { NETWORK_LABEL } from "@/lib/stellar/config";
 import deployments from "@/lib/stellar/generated/deployments.testnet.json";
 import { useWallet } from "@/lib/contexts/WalletContext";
-import { useRedeemAll, type PreparedWriteReview } from "@/lib/hooks/useStellar";
+import { useLedgerNow, useRedeemAll, reviewPreparedWrite, submitPrepared, type PreparedWriteReview } from "@/lib/hooks/useStellar";
 import { shouldSkipTxReview, TxReview, TxReviewPreferenceControl } from "@/components/tx-review";
 import type { ReviewModel } from "@/lib/stellar/tx-decode";
 import { TreasuryRiskLimits } from "@/components/treasury-risk-limits";
-import { VirtualTableBody } from "@/components/ui/virtual-list";
+import { DataTable, type ColumnDef } from "@/components/ui/data-table";
 import { ExportHistoryDialog } from "@/components/portfolio/export-history-dialog";
 import { PendingCopyTrades } from "@/components/copy-trade/PendingCopyTrades";
 import { SourceTag } from "@/components/ui/source-tag";
+import { AddressInput } from "@/components/ui/address-input";
+import { AddressText } from "@/components/ui/address-text";
+import { knownAddresses } from "@/lib/stellar/address-book";
+import { classify, type PolicyCheckedAddress } from "@/lib/stellar/address-policy";
+import { useQueryClient } from "@tanstack/react-query";
+import { useSettings } from "@/lib/settings/useSettings";
+import { estimateTtl, prepareExtendTtl, prepareRestore, type EntryTtl, type TtlEstimate } from "@/lib/stellar/ttl";
+import { ledgerClock } from "@/lib/stellar/ledger-clock";
+import { marketLedgerKey, positionLedgerKey } from "@/lib/stellar/ledger-entries";
+import { describeError } from "@/lib/stellar/errors";
+import { xdr } from "@stellar/stellar-sdk";
+import { RecentActivityLog } from "@/components/portfolio/recent-activity-log";
 
-const TerminalLog = () => {
-  const [logs, setLogs] = useState([
-    { text: "[2026-05-14 09:32:11] INITIALIZING ORACLE PROTOCOL...", color: "opacity-50" },
-    { text: "[SUCCESS] Market Resolution Detected: ETH_PRICE_MAY_26 -> YES (100.00%)", color: "text-secondary-fixed" },
-    { text: "[INFO] Wallet 0x8a1...f3e claimed 820.00 USDC in rewards.", color: "" },
-    { text: "[TRADE] Order Executed: SELL 500 'NO' Contracts on 'SpaceX_Mars_2026' at $0.42.", color: "" },
-    { text: "[PNL] Portfolio unrealized profit increased by 1.2% in last 60 minutes.", color: "" },
-    { text: "[SYSTEM] Syncing with Polymarket API... Node latency 14ms.", color: "text-surface-dim opacity-70" },
-    { text: "[SUCCESS] Limit order filled: 10,000 YES contracts @ $0.62.", color: "text-secondary-fixed" },
-  ]);
-
-  const terminalRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-      const newLogOptions = [
-        `[${time}] [HEARTBEAT] Pinged primary oracle cluster... 8ms`,
-        `[${time}] [UPDATE] Price Feed updated for BTC/USD: $64,210.04`,
-        `[${time}] [SECURE] Wallet session verified via ECDSA signature.`,
-        `[${time}] [INFO] New liquidity detected in Election markets.`
-      ];
-      const randomLog = newLogOptions[Math.floor(Math.random() * newLogOptions.length)];
-      setLogs(prev => [...prev.slice(-19), { text: randomLog, color: "text-surface-dim opacity-40 animate-pulse" }]);
-    }, 5000);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs]);
-
-  return (
-    <section className="lg:col-span-2 bg-on-background rounded shadow-lg overflow-hidden border border-outline">
-      <div className="px-4 py-3 border-b border-outline/30 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <div className="w-3 h-3 rounded-full bg-error"></div>
-          <div className="w-3 h-3 rounded-full bg-secondary-fixed"></div>
-          <div className="w-3 h-3 rounded-full bg-primary-fixed"></div>
-          <span className="font-data-mono text-[11px] text-surface-variant ml-4 uppercase tracking-widest">Transaction & Performance Log</span>
-        </div>
-        <Icon name="terminal" className="text-surface-variant text-[18px]" />
-      </div>
-      <div 
-        ref={terminalRef}
-        className="p-6 h-[400px] overflow-y-auto font-data-mono text-[12px] text-primary-fixed-dim leading-relaxed scrollbar-hide scroll-smooth"
-      >
-        {logs.map((log, i) => (
-          <div key={i} className={`mb-2 ${log.color}`}>
-            {log.text}
-          </div>
-        ))}
-        <div className="text-surface-dim opacity-40">... streaming real-time events ...</div>
-      </div>
-    </section>
-  );
-};
-
-interface PositionRowProps {
+/** One position as the table needs it: display strings plus typed sort keys. */
+interface PositionTableRow {
+  id: string;
   market: string;
   category: string;
   platform: string;
-  side: string;
-  sideColor: string;
+  side: "YES" | "NO";
   entry: string;
+  /** Backend float today; only this accessor changes when positions move to bigint. */
+  entryValue: number;
   prob: number | null;
-  yesNo: string;
   size: string;
+  costRaw: bigint | null;
   exitValue: string;
   exitSubLabel?: string;
   cappedWarning?: string | null;
   pnl: string;
+  pnlRaw: bigint | null;
   pnlPercent: string;
   pnlColor: string;
   status: string;
-  resolved?: boolean;
-  claimable?: boolean;
-  ariaRowIndex?: number;
+  resolved: boolean;
+  onChainMarketId: string | null;
+  txHash: string | null;
 }
 
-const PositionRow = ({ market, category, platform, side, sideColor, entry, prob, yesNo, size, exitValue, exitSubLabel, cappedWarning, pnl, pnlPercent, pnlColor, status, resolved, claimable, ariaRowIndex }: PositionRowProps) => {
-  return (
-    <tr
-      aria-rowindex={ariaRowIndex}
-      data-virtual-table-row={ariaRowIndex !== undefined ? ariaRowIndex - 2 : undefined}
-      className={`transition-colors border-b border-outline-variant hover:bg-surface-container/50 ${resolved ? 'bg-surface-container-highest' : ''}`}
-    >
-      <td className="px-6 py-4 font-body-md text-on-surface max-w-xs">
-        <span className="block truncate font-semibold">{market}</span>
-        <span className="text-[11px] text-outline uppercase">{category} • {platform}</span>
-      </td>
-      <td className="px-4 py-4">
-        <span className={`${sideColor} px-2 py-0.5 rounded text-[11px] font-bold`}>{side}</span>
-      </td>
-      <td className="px-4 py-4 text-right font-data-mono">{entry}</td>
-      <td className="px-4 py-4">
-        {prob === null ? (
-          <div className="text-center font-data-mono text-outline">—</div>
-        ) : (
-          <div className="flex flex-col gap-1 w-32 mx-auto">
-            <div className="flex justify-between text-[10px] text-outline font-bold">
-              <span>{prob}%</span>
-              <span>{yesNo}</span>
-            </div>
-            <div className="h-1 bg-outline-variant rounded-full overflow-hidden relative">
-              <div 
-                className={`h-full absolute left-0 top-0 ${side === 'YES' ? 'bg-secondary' : 'bg-tertiary'}`} 
-                style={{ width: `${prob}%` }}
-              ></div>
-            </div>
-          </div>
-        )}
-      </td>
-      <td className="px-4 py-4 text-right font-data-mono">
-        <div>{size}</div>
+const positionRowId = (row: PositionTableRow) => row.id;
+
+const POSITION_COLUMNS: ColumnDef<PositionTableRow>[] = [
+  {
+    id: "market",
+    header: "Market",
+    isRowHeader: true,
+    sortValue: (row) => row.market,
+    cell: (row) => (
+      <span className="block max-w-xs text-start font-body-md text-on-surface">
+        <span className="block truncate font-semibold">{row.market}</span>
+        <span className="text-[11px] text-outline uppercase">{row.category} • {row.platform}</span>
+      </span>
+    ),
+  },
+  {
+    id: "side",
+    header: "Side",
+    sortValue: (row) => row.side,
+    cell: (row) => (
+      <span className={`${row.side === "YES" ? "bg-secondary-container text-on-secondary-container" : "bg-tertiary-container text-on-tertiary-container"} px-2 py-0.5 rounded text-[11px] font-bold`}>{row.side}</span>
+    ),
+  },
+  { id: "entry", header: "Entry", numeric: true, sortValue: (row) => row.entryValue, cell: (row) => row.entry },
+  {
+    id: "probability",
+    header: "Probability",
+    align: "center",
+    sortValue: (row) => row.prob,
+    cell: (row) =>
+      row.prob === null ? (
+        <span className="text-outline">—</span>
+      ) : (
+        <span className="mx-auto flex w-32 flex-col gap-1">
+          <span className="flex justify-between text-[10px] font-bold text-outline">
+            <span>{row.prob}%</span>
+            <span>{row.side}</span>
+          </span>
+          <span aria-hidden="true" className="relative block h-1 overflow-hidden rounded-full bg-outline-variant">
+            <span className={`absolute start-0 top-0 block h-full ${row.side === "YES" ? "bg-secondary" : "bg-tertiary"}`} style={{ width: `${row.prob}%` }} />
+          </span>
+        </span>
+      ),
+  },
+  {
+    id: "size",
+    header: "Size (backend record)",
+    numeric: true,
+    sortValue: (row) => row.costRaw,
+    cell: (row) => (
+      <>
+        <div>{row.size}</div>
         <div className="text-[10px] text-outline">Backend record</div>
-      </td>
-      <td className="px-4 py-4 text-right font-data-mono">
-        <div className="font-semibold text-on-surface">{exitValue}</div>
-        {exitSubLabel && <div className="text-[10px] text-outline">{exitSubLabel}</div>}
-        {cappedWarning && (
-          <span
-            role="status"
-            className="mt-1 inline-block rounded bg-error-container px-1.5 py-0.5 text-[10px] font-bold text-tertiary-container"
-          >
-            {cappedWarning}
+      </>
+    ),
+  },
+  {
+    id: "exit",
+    header: "Exit value (on-chain)",
+    numeric: true,
+    cell: (row) => (
+      <>
+        <div className="font-semibold text-on-surface">{row.exitValue}</div>
+        {row.exitSubLabel && <div className="text-[10px] text-outline">{row.exitSubLabel}</div>}
+        {row.cappedWarning && (
+          <span role="status" className="mt-1 inline-block rounded bg-error-container px-1.5 py-0.5 text-[10px] font-bold text-tertiary-container">
+            {row.cappedWarning}
           </span>
         )}
-      </td>
-      <td className="px-4 py-4 text-right font-data-mono">
-        <div className={`${pnlColor} font-bold`}>{pnl}</div>
-        <div className={`text-[11px] ${pnlColor === 'text-secondary' ? 'text-secondary-container bg-on-secondary-fixed-variant' : 'text-tertiary-container bg-error-container'} px-1 rounded inline-block`}>
-          {pnlPercent}
+      </>
+    ),
+  },
+  {
+    id: "pnl",
+    header: "PnL (backend record)",
+    numeric: true,
+    sortValue: (row) => row.pnlRaw,
+    cell: (row) => (
+      <>
+        <div className={`${row.pnlColor} font-bold`}>{row.pnl}</div>
+        <div className={`text-[11px] ${row.pnlColor === "text-secondary" ? "text-secondary-container bg-on-secondary-fixed-variant" : "text-tertiary-container bg-error-container"} px-1 rounded inline-block`}>
+          {row.pnlPercent}
         </div>
         <div className="text-[10px] text-outline">Backend record</div>
-      </td>
-      <td className="px-4 py-4 text-center">
-        <span className={`text-[10px] ${resolved ? 'bg-on-background text-surface' : 'bg-primary-container text-on-primary-container'} px-2 py-0.5 rounded-full uppercase`}>
-          {status}
-        </span>
-      </td>
-      <td className="px-6 py-4 text-right space-x-2">
-        {claimable ? (
-          <button 
-            className="bg-secondary text-primary-foreground px-3 py-1 rounded font-label-caps text-[10px] uppercase shadow-sm active:scale-95 transition-transform"
-            onClick={() => alert("Reward claiming coming soon.")}
-          >
-            Claim Rewards
-          </button>
-        ) : (
-          <>
-            <button 
-              className="text-primary hover:underline font-label-caps text-label-caps"
-              onClick={() => alert("Position management coming soon.")}
-            >
-              Manage
-            </button>
-            <button 
-              className="text-tertiary hover:underline font-label-caps text-label-caps"
-              onClick={() => alert("Closing functionality coming soon.")}
-            >
-              Close
-            </button>
-          </>
-        )}
-      </td>
-    </tr>
+      </>
+    ),
+  },
+  {
+    id: "status",
+    header: "Status",
+    align: "center",
+    sortValue: (row) => row.status,
+    cell: (row) => (
+      <span className={`text-[10px] ${row.resolved ? "bg-on-background text-surface" : "bg-primary-container text-on-primary-container"} px-2 py-0.5 rounded-full uppercase`}>{row.status}</span>
+    ),
+  },
+  {
+    id: "actions",
+    header: "Treasury actions",
+    align: "end",
+    cell: (row) => <TreasuryPositionLinks row={row} />,
+  },
+];
+
+function TreasuryPositionLinks({ row }: { row: PositionTableRow }) {
+  const t = useTranslations();
+  const marketId = parseOnChainMarketId(row.onChainMarketId);
+  const hash = parseRouteTxHash(row.txHash);
+  return (
+    <span className="inline-flex flex-wrap justify-end gap-2">
+      {marketId ? (
+        <Link className="text-primary underline" href={routes.marketsQuickView({ onChainId: marketId })}>
+          {t("portfolio.treasury.market")}
+        </Link>
+      ) : <span className="text-outline">{t("portfolio.treasury.offChain")}</span>}
+      {hash && <Link className="text-primary underline" href={routes.tx(hash)}>{t("portfolio.treasury.transaction")}</Link>}
+    </span>
   );
-};
+}
 
 export default function PortfolioPage() {
   const [status, setStatus] = useState<"OPEN" | "CLOSED">("OPEN");
   const [exportOpen, setExportOpen] = useState(false);
   const wallet = useWallet();
+  const ledgerNow = useLedgerNow();
+  const [announcement, setAnnouncement] = useState<string | null>(null);
   const redeemBatch = useRedeemAll();
   const [reviewModel, setReviewModel] = useState<{ model: ReviewModel; changedFrom?: ReviewModel } | null>(null);
   const reviewResolver = useRef<((approved: boolean) => void) | null>(null);
@@ -216,11 +211,106 @@ export default function PortfolioPage() {
     basis: rawTreasuryValuation.mode,
     setBasis: rawTreasuryValuation.setMode,
   };
-  const { viewed, isWatching, setWatch, clearWatch } = useViewedAddress();
+
+  const positionRows: PositionTableRow[] = positions.map((pos) => {
+    const cost = pickRaw(pos.costBasisRaw, pos.size, "position.cost");
+    const costRaw = cost.raw;
+    const pnlExact = sumRaw(pos.realisedPnlRaw, pos.unrealisedPnlRaw);
+    const pnl =
+      pnlExact !== null
+        ? { raw: pnlExact, approximate: false }
+        : pickRaw(null, pos.pnl, "position.pnl");
+    const pnlRaw = pnl.raw;
+    const returnBps =
+      pnlRaw !== null && costRaw !== null && costRaw > 0n && !cost.approximate && !pnl.approximate
+        ? ratioBps(pnlRaw, costRaw)
+        : pnlRaw !== null && costRaw !== null && costRaw > 0n
+          ? ratioBps(pnlRaw, costRaw)
+          : null;
+    const returnApprox = cost.approximate || pnl.approximate;
+    const chainId = pos.market.onChainMarketId;
+    const valEntry = chainId !== null ? treasuryValuation.byMarketId.get(chainId) : undefined;
+    const val = valEntry?.valuation;
+
+    let exitValue = "—";
+    let exitSubLabel: string | undefined;
+    let cappedWarning: string | null = null;
+
+    if (val) {
+      if (val.basis === "resolution" && val.resolution !== null) {
+        exitValue = formatUsdcDisplay(val.resolution);
+        exitSubLabel = "Redeemable (on-chain)";
+      } else if (val.basis === "mid-only") {
+        exitValue = treasuryValuation.basis === "mid" ? formatUsdcDisplay(val.mid) : "—";
+        exitSubLabel = "Closed, awaiting resolution";
+      } else {
+        exitValue = formatUsdcDisplay(treasuryValuation.basis === "mid" ? val.mid : val.liquidation.value);
+        exitSubLabel = treasuryValuation.basis === "mid" ? "Mid (on-chain)" : "Exit (on-chain)";
+      }
+
+      if (val.liquidation.capped && valEntry) {
+        const soldShares = val.liquidation.sold.yes + val.liquidation.sold.no;
+        const heldShares = valEntry.holding.yes + valEntry.holding.no;
+        cappedWarning = `Only ${formatUsdc(soldShares, { maxDecimals: 2, grouping: true })} of ${formatUsdc(heldShares, { maxDecimals: 2, grouping: true })} shares sellable. Selling the rest would return only ${formatUsdcDisplay(val.liquidation.tailValue)} more`;
+      }
+    }
+
+    return {
+      id: pos.id,
+      market: pos.market.question,
+      category: pos.market.category,
+      platform: pos.market.onChainMarketId !== null ? `On-chain #${pos.market.onChainMarketId}` : "Not on-chain",
+      side: pos.direction,
+      entry: formatProbability(pos.entryPrice),
+      entryValue: pos.entryPrice,
+      prob: pos.currentPrice !== null ? Math.round(pos.currentPrice * 100) : null,
+      size: costRaw !== null ? (cost.approximate ? `≈${formatUsdcDisplay(costRaw)}` : formatUsdcDisplay(costRaw)) : "—",
+      costRaw,
+      exitValue,
+      exitSubLabel,
+      cappedWarning,
+      pnl: pnlRaw !== null ? (pnl.approximate ? `≈${formatSignedUsdc(pnlRaw)}` : formatSignedUsdc(pnlRaw)) : "—",
+      pnlRaw,
+      pnlPercent:
+        returnBps !== null
+          ? returnApprox
+            ? `≈${formatBps(returnBps, { signed: true })}`
+            : formatBps(returnBps, { signed: true })
+          : "—",
+      pnlColor: (pos.pnl ?? 0) >= 0 ? "text-secondary" : "text-tertiary",
+      status: pos.status,
+      resolved: pos.status !== "OPEN",
+      onChainMarketId: pos.market.onChainMarketId,
+      txHash: pos.trade?.txHash ?? null,
+    };
+  });
+  const { viewed, isWatching, pendingWatch, confirmPendingWatch, dismissPendingWatch, setWatch, clearWatch } = useViewedAddress();
   const [watchInput, setWatchInput] = useState("");
+  const [validatedWatch, setValidatedWatch] = useState<PolicyCheckedAddress | null>(null);
+  const watchForm = useFormErrors(["watchAddress"] as const);
+  const known = knownAddresses(wallet.address);
   const activeHolder = viewed ?? wallet.address;
   const addressPositions = useAddressPositions(activeHolder);
   const myPositions = useMyPositions();
+  const [reconcileProgress, setReconcileProgress] = useState<{ scanned: number; total: number } | null>(null);
+  const reconcileAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!activeHolder || !addressPositions.totalMarkets || addressPositions.coverage?.complete) {
+      setReconcileProgress(null);
+      return;
+    }
+    const controller = new AbortController();
+    reconcileAbortRef.current = controller;
+    void reconcileIndex(activeHolder, addressPositions.totalMarkets, {
+      signal: controller.signal,
+      onProgress: (scanned, total) => setReconcileProgress({ scanned, total }),
+    }).catch(() => {});
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeHolder, addressPositions.totalMarkets, addressPositions.coverage?.complete]);
   const currentRedeemIds = new Set(redeemBatch.discovery?.redeemables.map((item) => item.marketId.toString()) ?? []);
   const currentRedeemed = redeemBatch.discovery?.redeemables.filter(
     (item) => redeemBatch.states[item.marketId.toString()]?.s === "redeemed",
@@ -237,7 +327,8 @@ export default function PortfolioPage() {
     !currentRedeemIds.has(id) && (item.s === "redeemed" || item.s === "failed" || item.s === "skipped"),
   );
   const reviewRedeem = useCallback<PreparedWriteReview>(async (_prepared, model, changedFrom, forceReview = false) => {
-    if (!forceReview && shouldSkipTxReview()) return true;
+    if (reviewResolver.current) return false;
+    if (!forceReview && shouldSkipTxReview() && !_prepared.derived.protection) return true;
     return new Promise<boolean>((resolve) => {
       reviewResolver.current = resolve;
       setReviewModel({ model, changedFrom });
@@ -249,6 +340,94 @@ export default function PortfolioPage() {
     reviewResolver.current = null;
     resolve?.(approved);
   }, []);
+
+  const queryClient = useQueryClient();
+  const { settings } = useSettings(wallet.address);
+  const [selectedMarketIds, setSelectedMarketIds] = useState<Set<string>>(new Set());
+  const [horizonDays, setHorizonDays] = useState<number>(90);
+  const [isExtending, setIsExtending] = useState(false);
+  const [extendError, setExtendError] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+
+  const toggleMarketSelection = (id: string) => {
+    setSelectedMarketIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    const unarchived = addressPositions.rows.filter((r) => !r.archived);
+    if (selectedMarketIds.size === unarchived.length) {
+      setSelectedMarketIds(new Set());
+    } else {
+      setSelectedMarketIds(new Set(unarchived.map((r) => r.marketId.toString())));
+    }
+  };
+
+  const handleKeepAlive = async () => {
+    if (selectedMarketIds.size === 0 || !activeHolder || isWatching) return;
+    setIsExtending(true);
+    setExtendError(null);
+    try {
+      const speed = ledgerClock.getLedgerSpeed();
+      const latestSeq = addressPositions.rows[0]?.ttl?.position.latestLedger ?? (ledgerClock.getLatest()?.sequence ?? 1000);
+      const extendToLedgers = latestSeq + Math.round((horizonDays * 86400) / speed.mean);
+
+      const keys: xdr.LedgerKey[] = [];
+      const knownLiveUntil = new Map<string, number>();
+      for (const idStr of selectedMarketIds) {
+        const row = addressPositions.rows.find((r) => r.marketId.toString() === idStr);
+        if (!row) continue;
+        const posKey = row.ttl?.position.key ?? positionLedgerKey(row.marketId, activeHolder);
+        const mktKey = row.ttl?.market.key ?? marketLedgerKey(row.marketId);
+        keys.push(posKey, mktKey);
+        if (row.ttl?.position.liveUntil !== null && row.ttl?.position.liveUntil !== undefined) {
+          knownLiveUntil.set(posKey.toXDR("base64"), row.ttl.position.liveUntil);
+        }
+        if (row.ttl?.market.liveUntil !== null && row.ttl?.market.liveUntil !== undefined) {
+          knownLiveUntil.set(mktKey.toXDR("base64"), row.ttl.market.liveUntil);
+        }
+      }
+
+      const initial = await prepareExtendTtl(activeHolder, keys, extendToLedgers, { knownLiveUntil });
+      const reviewed = await reviewPreparedWrite(initial, reviewRedeem, () =>
+        prepareExtendTtl(activeHolder, keys, extendToLedgers, { knownLiveUntil }),
+      );
+      await submitPrepared(reviewed.prepared);
+      setSelectedMarketIds(new Set());
+      await queryClient.invalidateQueries({ queryKey: ["stellar"] });
+    } catch (err) {
+      setExtendError(describeError(err).message);
+    } finally {
+      setIsExtending(false);
+    }
+  };
+
+  const handleRestoreSingle = async (row: (typeof addressPositions.rows)[0]) => {
+    if (!activeHolder || isWatching) return;
+    const idStr = row.marketId.toString();
+    setRestoringId(idStr);
+    setRestoreError(null);
+    try {
+      const posKey = row.ttl?.position.key ?? positionLedgerKey(row.marketId, activeHolder);
+      const mktKey = row.ttl?.market.key ?? marketLedgerKey(row.marketId);
+      const keys = [posKey, mktKey];
+      const initial = await prepareRestore(activeHolder, keys);
+      const reviewed = await reviewPreparedWrite(initial, reviewRedeem, () =>
+        prepareRestore(activeHolder, keys),
+      );
+      await submitPrepared(reviewed.prepared);
+      await queryClient.invalidateQueries({ queryKey: ["stellar"] });
+    } catch (err) {
+      setRestoreError(describeError(err).message);
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
   useEffect(
     () => () => {
@@ -278,8 +457,8 @@ export default function PortfolioPage() {
               {isSummaryLoading
                 ? "..."
                 : (() => {
-                    const raw = floatUsdcToRaw(summary?.totalUsdc);
-                    return raw !== null ? formatUsdcDisplay(raw) : "—";
+                    const p = pickRaw(summary?.treasury?.navRaw ?? summary?.navRaw, summary?.totalUsdc, "summary.totalUsdc");
+                    return p.raw !== null ? (p.approximate ? `≈${formatUsdcDisplay(p.raw)}` : formatUsdcDisplay(p.raw)) : "—";
                   })()}
             </div>
             <div className="text-[10px] font-bold text-on-surface-variant mt-1">Backend record of the agent&apos;s holdings</div>
@@ -291,8 +470,8 @@ export default function PortfolioPage() {
               {isSummaryLoading
                 ? "..."
                 : (() => {
-                    const raw = floatUsdcToRaw(summary?.dailyPnl);
-                    return raw !== null ? `${formatSignedUsdc(raw)} today (backend record)` : "—";
+                    const p = pickRaw(null, summary?.dailyPnl, "summary.dailyPnl");
+                    return p.raw !== null ? `≈${formatSignedUsdc(p.raw)} today (backend record)` : "—";
                   })()}
             </div>
           </div>
@@ -385,26 +564,98 @@ export default function PortfolioPage() {
           )}
         </div>
 
+        {/* External ?watch= interstitial */}
+        {pendingWatch && (
+          <div
+            role="region"
+            aria-label="Confirm watched address"
+            className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-2"
+          >
+            <p className="text-xs font-bold text-on-surface">
+              This link asks to watch a Stellar address:
+            </p>
+            <div className="text-xs">
+              <AddressText address={pendingWatch} />
+            </div>
+            {classify(pendingWatch, known, { expect: "any" }).some((f) => f.kind === "lookalike") && (
+              <p className="text-xs font-bold text-error">
+                Warning: this address looks similar to a known counterparty.
+              </p>
+            )}
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={confirmPendingWatch}
+                className="bg-primary text-primary-foreground px-3 py-1.5 rounded text-xs font-bold"
+              >
+                View
+              </button>
+              <button
+                type="button"
+                onClick={dismissPendingWatch}
+                className="border border-outline-variant bg-white px-3 py-1.5 rounded text-xs font-medium"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Address Input & Quick Picks */}
         <div className="bg-surface-container-low border border-outline-variant rounded-xl p-4 mb-4">
+          <ErrorSummary
+            errors={watchForm.errors}
+            formError={watchForm.formError}
+            ids={watchForm.ids}
+            labels={{ watchAddress: "Watch address" }}
+            summaryRef={watchForm.summaryRef}
+            className="mb-3"
+          />
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              const trimmed = watchInput.trim();
-              if (!trimmed) return;
-              if (setWatch(trimmed)) {
+              const valid = watchForm.attemptSubmit(() => {
+                const res: Partial<Record<"watchAddress", string>> = {};
+                const val = validateWatchAddress(watchInput);
+                if (!val.ok) {
+                  res.watchAddress = val.error;
+                }
+                return res;
+              });
+              if (!valid) return;
+              const val = validateWatchAddress(watchInput);
+              if (!val.ok) return;
+              if (setWatch(val.address, { internal: true })) {
+                watchForm.announceSettled("watch", `Now viewing ${shortAddress(val.address, 4, 4)} in watch-only mode`);
                 setWatchInput("");
+                setValidatedWatch(null);
+                watchForm.clearErrors();
               }
             }}
-            className="flex flex-col sm:flex-row gap-2 mb-3"
+            className="flex flex-col sm:flex-row items-start gap-2 mb-3"
           >
-            <input
-              type="text"
-              placeholder="Watch an address (G... or C...)"
-              value={watchInput}
-              onChange={(e) => setWatchInput(e.target.value)}
-              className="flex-1 bg-white border border-outline-variant rounded-lg px-3 py-2 text-xs font-mono outline-none focus:ring-2 focus:ring-primary"
-            />
+            <Field className="flex-1 w-full">
+              <AddressInput
+                id={watchForm.ids.watchAddress.input}
+                value={watchInput}
+                onChange={(val) => {
+                  setWatchInput(val);
+                  if (watchForm.errors.watchAddress) {
+                    watchForm.clearErrors();
+                  }
+                }}
+                onValidated={setValidatedWatch}
+                policy="watch"
+                expect="any"
+                known={known}
+                placeholder="Watch an address (G... or C...)"
+                ariaLabel="Watch an address"
+              />
+              <FieldError
+                id={watchForm.ids.watchAddress.error}
+                message={watchForm.errors.watchAddress}
+              />
+            </Field>
             <button
               type="submit"
               className="bg-primary text-primary-foreground px-4 py-2 rounded-lg text-xs font-bold font-label-caps hover:brightness-110 transition-all shrink-0"
@@ -412,12 +663,13 @@ export default function PortfolioPage() {
               Watch
             </button>
           </form>
+          <FormStatus message={watchForm.statusMessage} />
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-[11px] text-on-surface-variant font-medium">Quick picks:</span>
             {wallet.isConnected && wallet.address && (
               <button
                 type="button"
-                onClick={() => { if (wallet.address) setWatch(wallet.address); }}
+                onClick={() => { if (wallet.address) setWatch(wallet.address, { internal: true }); }}
                 className={`px-2.5 py-1 rounded border text-xs transition-colors ${
                   activeHolder === wallet.address && !isWatching
                     ? "bg-primary text-primary-foreground border-primary font-bold"
@@ -476,48 +728,206 @@ export default function PortfolioPage() {
                 : "This address holds no position shares on-chain."}
             </p>
           ) : (
-            <ul className="divide-y divide-outline-variant">
-              {addressPositions.rows.map((row) => {
-                const settled = row.settlement !== null;
-                return (
-                  <li key={row.marketId.toString()} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-6 py-3">
-                    <span className="max-w-xl flex-1 truncate font-body-md text-body-md font-semibold text-on-surface">
-                      {row.question ?? `Market #${row.marketId.toString()}`}
-                    </span>
-                    <span className="font-data-mono text-data-mono text-on-surface-variant">
-                      {row.yes > 0n ? `${formatUsdc(row.yes, { maxDecimals: 2, grouping: true })} YES` : ""}
-                      {row.yes > 0n && row.no > 0n ? " · " : ""}
-                      {row.no > 0n ? `${formatUsdc(row.no, { maxDecimals: 2, grouping: true })} NO` : ""}
-                    </span>
-                    {row.yesBps !== null && (
-                      <span className="font-data-mono text-data-mono text-on-surface-variant">
-                        YES {row.yesBps / 100}%
+            <>
+              {addressPositions.rows.length > 0 && !isWatching && wallet.isConnected && (
+                <div className="border-b border-outline-variant bg-surface-container/30 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      id="select-all-positions"
+                      aria-label="Select all unarchived positions for storage extension"
+                      checked={
+                        selectedMarketIds.size > 0 &&
+                        selectedMarketIds.size === addressPositions.rows.filter((r) => !r.archived).length
+                      }
+                      onChange={toggleSelectAll}
+                      className="rounded border-outline cursor-pointer"
+                    />
+                    <label htmlFor="select-all-positions" className="font-medium text-on-surface cursor-pointer">
+                      Select all
+                    </label>
+                    {selectedMarketIds.size > 0 && (
+                      <span className="text-on-surface-variant font-data-mono ms-1">
+                        ({selectedMarketIds.size} selected)
                       </span>
                     )}
-                    <span className="font-data-mono text-data-mono font-semibold text-on-background">
-                      {row.valueRaw === null ? "—" : `${formatUsdc(row.valueRaw, { maxDecimals: 2, grouping: true })} USDC`}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                        row.settlement === "yes" || row.settlement === "no"
-                          ? "bg-secondary-container text-on-secondary-container"
-                          : row.settlement === "void"
-                            ? "bg-surface-container-highest text-on-surface-variant"
-                            : "bg-primary-container text-on-primary-container"
-                      }`}>
-                        {settled ? `Settled · ${row.settlement}` : "Open"}
-                      </span>
-                      <SourceTag source="chain" />
+                  </div>
+
+                  {selectedMarketIds.size > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label htmlFor="ttl-horizon-select" className="text-on-surface-variant font-medium">
+                        Extend by:
+                      </label>
+                      <select
+                        id="ttl-horizon-select"
+                        aria-label="Choose storage extension horizon"
+                        value={horizonDays}
+                        onChange={(e) => setHorizonDays(Number(e.target.value))}
+                        className="rounded border border-outline-variant bg-surface px-2 py-1 text-xs text-on-surface font-semibold"
+                      >
+                        <option value={30}>30 days</option>
+                        <option value={60}>60 days</option>
+                        <option value={90}>90 days</option>
+                        <option value={180}>180 days</option>
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="keep-alive-btn"
+                        disabled={isExtending}
+                        onClick={() => void handleKeepAlive()}
+                        className="rounded bg-primary px-3 py-1 font-semibold text-on-primary disabled:opacity-50"
+                      >
+                        {isExtending ? "Extending…" : "Keep alive"}
+                      </button>
                     </div>
-                    {row.archived && (
-                      <span className="font-data-mono text-[10px] text-outline">archived</span>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+                  )}
+                </div>
+              )}
+              <p className="px-6 py-1.5 text-[11px] text-on-surface-variant border-b border-outline-variant italic">
+                Storage extension preserves entry availability on-chain, but does not extend redemption or claim deadlines. Unredeemed shares remain subject to market settlement forfeiture.
+              </p>
+              {extendError && (
+                <p className="px-6 py-2 text-xs text-error border-b border-outline-variant" role="alert">{extendError}</p>
+              )}
+              {restoreError && (
+                <p className="px-6 py-2 text-xs text-error border-b border-outline-variant" role="alert">{restoreError}</p>
+              )}
+              <ul className="divide-y divide-outline-variant">
+                {addressPositions.rows.map((row) => {
+                  const settled = row.settlement !== null;
+                  const speed = ledgerClock.getLedgerSpeed();
+                  const posTtl = row.ttl?.position ? estimateTtl(row.ttl.position, speed) : null;
+                  const mktTtl = row.ttl?.market ? estimateTtl(row.ttl.market, speed) : null;
+                  let sooner: TtlEstimate | null = null;
+                  if (posTtl && mktTtl) {
+                    sooner = posTtl.ledgersLeft <= mktTtl.ledgersLeft ? posTtl : mktTtl;
+                  } else {
+                    sooner = posTtl ?? mktTtl;
+                  }
+                  const isArchived = row.archived || sooner?.archived;
+                  const thresholds = settings.ttlThresholdsDays ?? [30, 7];
+                  const [warnHigh, warnCrit] = [Math.max(...thresholds), Math.min(...thresholds)];
+                  const daysLeft = sooner ? Math.round(sooner.etaSeconds / 86400) : null;
+                  const minDays = sooner ? Math.round(sooner.etaRangeSeconds[0] / 86400) : null;
+                  const maxDays = sooner ? Math.round(sooner.etaRangeSeconds[1] / 86400) : null;
+
+                  return (
+                    <li key={row.marketId.toString()} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-6 py-3">
+                      <div className="flex items-center gap-3 max-w-xl flex-1 truncate">
+                        {!isWatching && wallet.isConnected && !row.archived && (
+                          <input
+                            type="checkbox"
+                            aria-label={`Select market #${row.marketId.toString()} for storage extension`}
+                            checked={selectedMarketIds.has(row.marketId.toString())}
+                            onChange={() => toggleMarketSelection(row.marketId.toString())}
+                            className="rounded border-outline cursor-pointer"
+                          />
+                        )}
+                        <span className="truncate font-body-md text-body-md font-semibold text-on-surface">
+                          {row.question ?? `Market #${row.marketId.toString()}`}
+                        </span>
+                      </div>
+                      <span className="font-data-mono text-data-mono text-on-surface-variant">
+                        {row.yes > 0n ? `${formatUsdc(row.yes, { maxDecimals: 2, grouping: true })} YES` : ""}
+                        {row.yes > 0n && row.no > 0n ? " · " : ""}
+                        {row.no > 0n ? `${formatUsdc(row.no, { maxDecimals: 2, grouping: true })} NO` : ""}
+                      </span>
+                      {row.yesBps !== null && (
+                        <span className="font-data-mono text-data-mono text-on-surface-variant">
+                          YES {row.yesBps / 100}%
+                        </span>
+                      )}
+                      <span className="font-data-mono text-data-mono font-semibold text-on-background">
+                        {row.valueRaw === null ? "—" : `${formatUsdc(row.valueRaw, { maxDecimals: 2, grouping: true })} USDC`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                          row.settlement === "yes" || row.settlement === "no"
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : row.settlement === "void"
+                              ? "bg-surface-container-highest text-on-surface-variant"
+                              : "bg-primary-container text-on-primary-container"
+                        }`}>
+                          {settled ? `Settled · ${row.settlement}` : "Open"}
+                        </span>
+                        <SourceTag source="chain" />
+                      </div>
+                      {!isArchived && (
+                        <PositionActions
+                          row={row}
+                          ledgerNow={ledgerNow.data}
+                          review={reviewRedeem}
+                          slippageBps={settings.slippageBps}
+                          disabledReason={
+                            isWatching ? "Viewing another address (read-only)" :
+                              wallet.isWrongNetwork ? "Wrong network" :
+                                !wallet.isConnected ? "Connect a wallet" :
+                                  reviewModel ? "Finish the current transaction review" : undefined
+                          }
+                          onAnnounce={setAnnouncement}
+                        />
+                      )}
+                      {isArchived ? (
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            data-testid={`ttl-needs-restore-${row.marketId}`}
+                            className="rounded bg-error-container px-2 py-0.5 text-[10px] font-bold text-tertiary-container"
+                          >
+                            Needs restore
+                          </span>
+                          {!isWatching && wallet.isConnected && (
+                            <button
+                              type="button"
+                              data-testid={`restore-entry-${row.marketId}`}
+                              disabled={restoringId === row.marketId.toString()}
+                              onClick={() => void handleRestoreSingle(row)}
+                              className="rounded border border-outline-variant px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-surface-container"
+                            >
+                              {restoringId === row.marketId.toString() ? "Restoring…" : "Restore"}
+                            </button>
+                          )}
+                        </div>
+                      ) : sooner && (row.ttl?.position?.liveUntil !== null || row.ttl?.market?.liveUntil !== null) ? (
+                        <span
+                          data-testid={`ttl-badge-${row.marketId}`}
+                          title={`Storage expires in ~${daysLeft} days (estimated range: ${minDays}–${maxDays} days)`}
+                          className={`rounded px-2 py-0.5 text-[10px] ${
+                            daysLeft !== null && daysLeft <= warnCrit
+                              ? "bg-error/20 font-bold text-error border border-error/40"
+                              : daysLeft !== null && daysLeft <= warnHigh
+                                ? "bg-warning/20 font-semibold text-warning border border-warning/40"
+                                : "font-data-mono text-outline"
+                          }`}
+                        >
+                          Storage expires in ~{daysLeft} days
+                        </span>
+                      ) : (
+                        <span data-testid={`ttl-badge-${row.marketId}`} className="font-data-mono text-[10px] text-outline">
+                          Storage expires: unknown
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
           )}
-          {addressPositions.scanLimited && (
+          {reconcileProgress && (
+            <div className="border-t border-outline-variant px-6 py-2 flex items-center justify-between text-xs text-on-surface-variant">
+              <span>Checking older markets… {reconcileProgress.scanned.toLocaleString()} / {reconcileProgress.total.toLocaleString()}</span>
+              <button
+                type="button"
+                className="underline hover:text-primary ml-2"
+                onClick={() => {
+                  reconcileAbortRef.current?.abort();
+                  setReconcileProgress(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+          {!reconcileProgress && addressPositions.scanLimited && (
             <p className="border-t border-outline-variant px-6 py-2 text-xs text-on-surface-variant">
               The scan limit was reached; the newest markets were checked first.
             </p>
@@ -551,8 +961,8 @@ export default function PortfolioPage() {
             <div className="font-label-caps text-[10px] text-outline mb-1">DEPLOYED (BACKEND RECORD)</div>
             <div className="font-data-mono font-bold text-lg text-secondary">
               {(() => {
-                const raw = floatUsdcToRaw(summary?.deployedCapital ?? 0);
-                return raw !== null ? formatUsdcDisplay(raw) : "—";
+                const p = pickRaw(null, summary?.deployedCapital ?? 0, "summary.deployedCapital");
+                return p.raw !== null ? `≈${formatUsdcDisplay(p.raw)}` : "—";
               })()}
             </div>
           </div>
@@ -626,6 +1036,32 @@ export default function PortfolioPage() {
         {!wallet.isConnected && <p className="mt-4 text-sm text-on-surface-variant">Connect a Stellar wallet to scan your positions.</p>}
         {wallet.isWrongNetwork && <p className="mt-4 text-sm text-error">Switch your wallet to {NETWORK_LABEL} to redeem positions.</p>}
         {redeemBatch.error && <p className="mt-4 text-sm text-error" role="alert">{redeemBatch.error}</p>}
+        {redeemBatch.notices.length > 0 && (
+          <div className="mt-4 space-y-2" role="status">
+            {redeemBatch.notices.map((notice) => (
+              <p key={notice.id} className="text-sm text-tertiary">
+                Market #{notice.id}: {notice.error}
+              </p>
+            ))}
+          </div>
+        )}
+
+        {redeemBatch.discovery && redeemBatch.discovery.redeemables.some((item) => item.archived) && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
+            <span className="font-semibold text-on-surface">
+              {redeemBatch.discovery.redeemables.filter((item) => item.archived).length} position(s) are archived and require restoring before redemption.
+            </span>
+            <button
+              type="button"
+              data-testid="redeem-restore-archived-btn"
+              disabled={redeemBatch.restoring || redeemBatch.running || !wallet.isConnected}
+              onClick={() => void redeemBatch.restoreArchived?.(reviewRedeem)}
+              className="rounded bg-secondary px-3 py-1 font-semibold text-on-secondary disabled:opacity-50"
+            >
+              {redeemBatch.restoring ? "Restoring archived…" : "Restore archived first"}
+            </button>
+          </div>
+        )}
 
         {redeemBatch.discovery && redeemBatch.discovery.redeemables.length > 0 && (
           <ul className="mt-5 divide-y divide-outline-variant rounded border border-outline-variant">
@@ -708,110 +1144,24 @@ export default function PortfolioPage() {
             </div>
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table
-            className="w-full border-collapse text-left min-w-[1000px]"
-            aria-rowcount={positions.length > 0 ? positions.length + 1 : undefined}
-          >
-            <thead>
-              <tr aria-rowindex={1} className="bg-surface font-label-caps text-label-caps text-outline border-b border-outline-variant">
-                <th className="px-6 py-4 font-semibold">MARKET</th>
-                <th className="px-4 py-4 font-semibold">SIDE</th>
-                <th className="px-4 py-4 font-semibold text-right">ENTRY</th>
-                <th className="px-4 py-4 font-semibold text-center">PROBABILITY</th>
-                <th className="px-4 py-4 font-semibold text-right">SIZE (BACKEND RECORD)</th>
-                <th className="px-4 py-4 font-semibold text-right">EXIT VALUE (ON-CHAIN)</th>
-                <th className="px-4 py-4 font-semibold text-right">PNL (BACKEND RECORD)</th>
-                <th className="px-4 py-4 font-semibold text-center">STATUS</th>
-                <th className="px-6 py-4 font-semibold text-right">ACTIONS</th>
-              </tr>
-            </thead>
-            {isPositionsLoading ? (
-              <tbody className="divide-y divide-outline-variant">
-                <tr>
-                  <td colSpan={9} className="px-6 py-8 text-center text-on-surface-variant">Loading positions...</td>
-                </tr>
-              </tbody>
-            ) : positions.length === 0 ? (
-              <tbody className="divide-y divide-outline-variant">
-                <tr>
-                  <td colSpan={9} className="px-6 py-8 text-center text-on-surface-variant">No active positions found.</td>
-                </tr>
-              </tbody>
-            ) : (
-              <VirtualTableBody
-                items={positions}
-                colSpan={9}
-                getKey={(pos) => pos.id}
-                estimateSize={() => 68}
-                restorationKey="portfolio_positions"
-                renderRow={(pos, _idx, a11y) => {
-                  const costRaw = floatUsdcToRaw(pos.size);
-                  const pnlRaw = pos.pnl !== null ? floatUsdcToRaw(pos.pnl) : null;
-                  const returnBps = pnlRaw !== null && costRaw !== null && costRaw > 0n ? ratioBps(pnlRaw, costRaw) : null;
-                  const chainId = pos.market.onChainMarketId;
-                  const valEntry = chainId !== null ? treasuryValuation.byMarketId.get(chainId) : undefined;
-                  const val = valEntry?.valuation;
-
-                  let exitValue = "—";
-                  let exitSubLabel: string | undefined;
-                  let cappedWarning: string | null = null;
-
-                  if (val) {
-                    if (val.basis === "resolution" && val.resolution !== null) {
-                      exitValue = formatUsdcDisplay(val.resolution);
-                      exitSubLabel = "Redeemable (on-chain)";
-                    } else if (val.basis === "mid-only") {
-                      exitValue = treasuryValuation.basis === "mid" ? formatUsdcDisplay(val.mid) : "—";
-                      exitSubLabel = "Closed, awaiting resolution";
-                    } else {
-                      exitValue = formatUsdcDisplay(
-                        treasuryValuation.basis === "mid" ? val.mid : val.liquidation.value,
-                      );
-                      exitSubLabel = treasuryValuation.basis === "mid" ? "Mid (on-chain)" : "Exit (on-chain)";
-                    }
-
-                    if (val.liquidation.capped && valEntry) {
-                      const soldShares = val.liquidation.sold.yes + val.liquidation.sold.no;
-                      const heldShares = valEntry.holding.yes + valEntry.holding.no;
-                      cappedWarning = `Only ${formatUsdc(soldShares, { maxDecimals: 2, grouping: true })} of ${formatUsdc(heldShares, { maxDecimals: 2, grouping: true })} shares sellable`;
-                    }
-                  }
-
-                  return (
-                    <PositionRow 
-                      key={pos.id}
-                      ariaRowIndex={a11y["aria-rowindex"]}
-                      market={pos.market.question}
-                      category={pos.market.category}
-                      platform={pos.market.onChainMarketId !== null ? `On-chain #${pos.market.onChainMarketId}` : "Not on-chain"}
-                      side={pos.direction}
-                      sideColor={pos.direction === 'YES' ? "bg-secondary-container text-on-secondary-container" : "bg-tertiary-container text-on-tertiary-container"}
-                      entry={formatProbability(pos.entryPrice)}
-                      prob={pos.currentPrice !== null ? Math.round(pos.currentPrice * 100) : null}
-                      yesNo={pos.direction}
-                      size={costRaw !== null ? formatUsdcDisplay(costRaw) : "—"}
-                      exitValue={exitValue}
-                      exitSubLabel={exitSubLabel}
-                      cappedWarning={cappedWarning}
-                      pnl={pnlRaw !== null ? formatSignedUsdc(pnlRaw) : "—"}
-                      pnlPercent={returnBps !== null ? formatBps(returnBps, { signed: true }) : "—"}
-                      pnlColor={(pos.pnl ?? 0) >= 0 ? 'text-secondary' : 'text-tertiary'}
-                      status={pos.status}
-                      resolved={pos.status !== 'OPEN'}
-                      claimable={pos.status === 'CLOSED'}
-                    />
-                  );
-                }}
-              />
-            )}
-          </table>
+        <div className="px-2 pb-2">
+          <DataTable<PositionTableRow>
+            caption={status === "OPEN" ? "Open positions" : "Resolved positions"}
+            captionHidden
+            columns={POSITION_COLUMNS}
+            rows={positionRows}
+            getRowId={positionRowId}
+            loading={isPositionsLoading}
+            emptyState="No active positions found."
+            rowClassName={(row) => (row.resolved ? "bg-surface-container-highest" : undefined)}
+            virtualize={{ estimateSize: 68, restorationKey: "portfolio_positions" }}
+          />
         </div>
       </section>
 
       {/* Performance Log & Reasoning Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        <TerminalLog />
+        <RecentActivityLog />
 
         {/* AI Reasoning Sidebar (Oracle Insights) */}
         <aside className="flex flex-col gap-6">
@@ -895,6 +1245,7 @@ export default function PortfolioPage() {
           onCancel={() => closeReview(false)}
         />
       )}
+      <LiveRegion message={announcement} />
       <ExportHistoryDialog open={exportOpen} onClose={() => setExportOpen(false)} />
     </main>
   );

@@ -1,7 +1,7 @@
 "use client";
 import { Icon } from "@/components/ui/icon";
 
-import React, { Suspense, useState, useEffect, useRef } from "react";
+import React, { Suspense, useState } from "react";
 import { motion } from "framer-motion";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -9,6 +9,12 @@ import PriceChart from "@/components/charts/price-chart";
 import { usePriceHistory } from "@/lib/hooks/usePriceHistory";
 import { DepthChart } from "@/components/charts/depth-chart";
 import { DemoBadge } from "@/components/ui/demo-badge";
+import { SafeText } from "@/components/safe-text";
+import { asDemoId, parseMarketPageParams, routes } from "@/lib/routes";
+// Issue #231/#447: lazy-load committee section for markets using ResolutionSpec::Committee
+import dynamic from "next/dynamic";
+import { useResolverCommittee } from "@/lib/hooks/useResolverCommittee";
+const MarketCommitteeSection = dynamic(() => import("@/components/market/committee-panel").then((m) => ({ default: m.MarketCommitteeSection })), { ssr: false, loading: () => null });
 
 const MarketHeader = () => {
   return (
@@ -19,9 +25,11 @@ const MarketHeader = () => {
             <span className="px-2 py-0.5 bg-primary-container text-on-primary-container font-label-caps text-[10px] rounded">POLITICS</span>
             <span className="text-on-surface-variant font-data-mono text-label-caps">#MKT-9204</span>
           </div>
-          <h1 className="font-display-lg text-display-lg text-on-background max-w-3xl">Will the US Federal Reserve lower rates by 50bps in Q4?</h1>
+          <h1 className="font-display-lg text-display-lg text-on-background max-w-3xl">
+            <SafeText text="Will the US Federal Reserve lower rates by 50bps in Q4?" />
+          </h1>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-8 border-l border-outline-variant pl-8">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-8 border-s border-outline-variant ps-8">
           <div>
             <p className="font-label-caps text-label-caps text-on-surface-variant mb-1">PROBABILITY</p>
             <p className="font-headline-md text-headline-md text-secondary">64.2%</p>
@@ -44,14 +52,14 @@ const MarketHeader = () => {
       {/* Quick Links */}
       <div className="flex flex-wrap gap-2">
         <Link
-          href="/market/9204/trace-history"
+          href={routes.marketTraceHistory(asDemoId("9204"))}
           className="px-4 py-2 bg-surface-container border border-outline-variant text-on-surface rounded font-label-caps text-label-caps hover:bg-surface-container-high transition-colors flex items-center gap-2"
         >
           <Icon name="history" className="text-base" />
           Trace History
         </Link>
         <Link
-          href="/market/9204/trades"
+          href={routes.marketTrades(asDemoId("9204"))}
           className="px-4 py-2 bg-surface-container border border-outline-variant text-on-surface rounded font-label-caps text-label-caps hover:bg-surface-container-high transition-colors flex items-center gap-2"
         >
           <Icon name="link" className="text-base" />
@@ -67,9 +75,20 @@ const MarketHeader = () => {
 // useSearchParams can prerender without bailing out the whole page.
 const MarketPriceSection = () => {
   const searchParams = useSearchParams();
-  const onChainId = searchParams.get("onChainId");
+  const parsed = parseMarketPageParams(searchParams);
+  const onChainId = parsed.ok ? parsed.onChainId : null;
   const { points } = usePriceHistory(onChainId);
-  return <PriceChart points={points} />;
+  return <PriceChart points={points} onChainMarketId={onChainId} />;
+};
+
+/** Renders the committee section only when the market has a CommitteeRef. */
+const MarketCommitteeSlot = () => {
+  const searchParams = useSearchParams();
+  const parsed = parseMarketPageParams(searchParams);
+  const onChainId = parsed.ok && parsed.onChainId !== null ? BigInt(parsed.onChainId) : null;
+  const { data } = useResolverCommittee(onChainId);
+  if (!onChainId || data?.status === "not-committee" || data === undefined) return null;
+  return <MarketCommitteeSection marketId={onChainId} />;
 };
 
 const MarketPriceSkeleton = () => (
@@ -106,8 +125,8 @@ const AIConfidenceInterval = () => {
       <h3 className="font-label-caps text-label-caps text-on-surface-variant mb-6 uppercase tracking-widest">AI Confidence Interval</h3>
       <div className="relative py-4">
         <div className="h-1 bg-outline-variant w-full rounded-full"></div>
-        <div className="absolute top-1/2 -translate-y-1/2 left-[58%] right-[32%] h-3 bg-primary-container/40 rounded-full border-x-2 border-primary"></div>
-        <div className="absolute top-1/2 -translate-y-1/2 left-[64%] w-4 h-4 bg-primary rounded-full border-2 border-white shadow-sm"></div>
+        <div className="absolute top-1/2 -translate-y-1/2 start-[58%] end-[32%] h-3 bg-primary-container/40 rounded-full border-x-2 border-primary"></div>
+        <div className="absolute top-1/2 -translate-y-1/2 start-[64%] w-4 h-4 bg-primary rounded-full border-2 border-white shadow-sm"></div>
       </div>
       <div className="flex justify-between mt-4">
         <div className="text-center">
@@ -143,14 +162,14 @@ const RecentActivity = () => {
         </div>
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full text-left font-data-mono text-body-md">
+        <table className="w-full text-start font-data-mono text-body-md">
           <thead>
             <tr className="border-b border-outline-variant bg-surface-container-low">
               <th className="px-6 py-3 font-label-caps text-on-surface-variant">SIDE</th>
               <th className="px-6 py-3 font-label-caps text-on-surface-variant">PRICE</th>
               <th className="px-6 py-3 font-label-caps text-on-surface-variant">SHARES</th>
               <th className="px-6 py-3 font-label-caps text-on-surface-variant">TOTAL</th>
-              <th className="px-6 py-3 font-label-caps text-on-surface-variant text-right">TIME</th>
+              <th className="px-6 py-3 font-label-caps text-on-surface-variant text-end">TIME</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-outline-variant">
@@ -160,7 +179,7 @@ const RecentActivity = () => {
                 <td className="px-6 py-4">{activity.price}</td>
                 <td className="px-6 py-4">{activity.shares}</td>
                 <td className="px-6 py-4 font-bold text-on-surface">{activity.total}</td>
-                <td className="px-6 py-4 text-right text-on-surface-variant">{activity.time}</td>
+                <td className="px-6 py-4 text-end text-on-surface-variant">{activity.time}</td>
               </tr>
             ))}
           </tbody>
@@ -192,7 +211,7 @@ const TradeExecution = () => {
                 value={amount}
                 onChange={(e) => setAmount(Number(e.target.value))}
               />
-              <span className="absolute right-4 top-1/2 -translate-y-1/2 text-on-surface-variant font-bold cursor-pointer">MAX</span>
+              <span className="absolute end-4 top-1/2 -translate-y-1/2 text-on-surface-variant font-bold cursor-pointer">MAX</span>
             </div>
           </div>
           <div className="grid grid-cols-2 gap-4">
@@ -230,7 +249,7 @@ const TradeExecution = () => {
             BUY YES
           </button>
           <Link 
-            href="/copy-trade?marketId=MKT-9204"
+            href={routes.copyTrade({ marketId: asDemoId("MKT-9204") })}
             className="w-full bg-primary-container text-on-primary-container py-3 rounded-xl font-label-caps text-label-caps flex items-center justify-center gap-2 hover:opacity-90 transition-opacity"
           >
             <Icon name="content_copy" className="text-[18px]" />
@@ -244,21 +263,19 @@ const TradeExecution = () => {
           <div className="bg-white w-full max-w-[480px] rounded-xl shadow-2xl overflow-hidden border border-outline-variant animate-in fade-in zoom-in duration-300">
             <div className="p-6 border-b border-outline-variant flex justify-between items-center bg-surface-container-low">
               <h2 className="font-headline-sm text-headline-sm text-on-surface">Execution Terminal</h2>
+              <DemoBadge />
               <button onClick={() => setIsTerminalOpen(false)} className="text-on-surface-variant hover:text-on-surface">
                 <Icon name="close" />
               </button>
             </div>
             <div className="p-6 space-y-6">
-              <p className="text-on-surface-variant">Confirming trade for <strong>{amount} USDC</strong> on <strong>#MKT-9204</strong>.</p>
-              <button 
-                className="w-full bg-primary text-primary-foreground py-4 rounded-xl font-headline-sm"
-                onClick={() => {
-                  alert("Trade executed successfully!");
-                  setIsTerminalOpen(false);
-                }}
+              <p className="text-on-surface-variant">Demo order for <strong>{amount} USDC</strong> on <strong>#MKT-9204</strong>.</p>
+              <Link
+                href={routes.marketsQuickView()}
+                className="block w-full rounded-xl bg-primary py-4 text-center font-headline-sm text-primary-foreground"
               >
-                CONFIRM EXECUTION
-              </button>
+                Open a live market to trade
+              </Link>
             </div>
           </div>
         </div>
@@ -275,25 +292,25 @@ const OracleInsights = () => {
         <h3 className="font-headline-sm text-headline-sm text-primary">Oracle Insights</h3>
       </div>
       <div className="p-6 space-y-8 relative">
-        <div className="absolute left-[33px] top-8 bottom-8 w-[2px] bg-primary/10"></div>
-        <div className="relative pl-10">
-          <div className="absolute left-0 top-1 w-4 h-4 rounded-full bg-primary border-4 border-[#f0f9fa] z-10"></div>
+        <div className="absolute start-[33px] top-8 bottom-8 w-[2px] bg-primary/10"></div>
+        <div className="relative ps-10">
+          <div className="absolute start-0 top-1 w-4 h-4 rounded-full bg-primary border-4 border-[#f0f9fa] z-10"></div>
           <p className="font-label-caps text-[10px] text-primary/70 mb-1">RECENT • 2H AGO</p>
           <h4 className="font-body-lg font-bold text-on-background mb-2">Hawkish Sentiment Surge</h4>
           <p className="text-on-surface-variant leading-relaxed">
             Natural language processing of latest FOMC minutes indicates a 12% shift toward hawkish positioning. Market is underpricing persistent inflation data.
           </p>
         </div>
-        <div className="relative pl-10">
-          <div className="absolute left-0 top-1 w-4 h-4 rounded-full bg-outline-variant border-4 border-[#f0f9fa] z-10"></div>
+        <div className="relative ps-10">
+          <div className="absolute start-0 top-1 w-4 h-4 rounded-full bg-outline-variant border-4 border-[#f0f9fa] z-10"></div>
           <p className="font-label-caps text-[10px] text-on-surface-variant mb-1">STABLE • 1D AGO</p>
           <h4 className="font-body-lg font-bold text-on-background mb-2">Whale Accumulation</h4>
           <p className="text-on-surface-variant leading-relaxed">
             Three institutional-grade wallets have entered large &apos;YES&apos; positions totaling $1.2M. Historically, this signature precedes a 5% price appreciation.
           </p>
         </div>
-        <div className="relative pl-10">
-          <div className="absolute left-0 top-1 w-4 h-4 rounded-full bg-outline-variant border-4 border-[#f0f9fa] z-10"></div>
+        <div className="relative ps-10">
+          <div className="absolute start-0 top-1 w-4 h-4 rounded-full bg-outline-variant border-4 border-[#f0f9fa] z-10"></div>
           <p className="font-label-caps text-[10px] text-on-surface-variant mb-1">LEGACY • 3D AGO</p>
           <h4 className="font-body-lg font-bold text-on-background mb-2">Initial Market Seeding</h4>
           <p className="text-on-surface-variant leading-relaxed">
@@ -302,56 +319,6 @@ const OracleInsights = () => {
         </div>
         <button className="w-full py-2 text-primary font-label-caps text-label-caps hover:bg-primary/5 transition-colors rounded">VIEW FULL MODEL ARCHITECTURE</button>
       </div>
-    </div>
-  );
-};
-
-const TerminalLogs = () => {
-  const [logs, setLogs] = useState([
-    { text: "[14:22:01] INBOUND: Transaction 0x72...9a41 validated", color: "text-secondary-fixed-dim" },
-    { text: "[14:22:04] ANALYSIS: Correlation coefficient updated (0.84)", color: "text-on-primary-container" },
-    { text: "[14:22:09] LIQUIDITY: Depth rebalance on NO contracts", color: "text-tertiary-fixed-dim" },
-    { text: "[14:22:15] MONITOR: Polling 12 external oracle sources...", color: "" },
-    { text: "[14:22:18] SIGNAL: Sentiment outlier detected in Bloomberg Terminal stream", color: "text-secondary-fixed-dim" },
-    { text: "[14:22:25] EXEC: OracleDesk automated market maker recalibrating spreads", color: "" },
-    { text: "[14:22:31] DATA: FedWatch tool update ingested (25bps delta)", color: "text-on-primary-container" },
-  ]);
-  
-  const terminalRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-      const newLogOptions = [
-        { text: `[${time}] SYNC: Block ${Math.floor(Math.random() * 10000000)} confirmed`, color: "" },
-        { text: `[${time}] WARN: Slippage tolerance threshold (0.5%)`, color: "text-tertiary-fixed-dim" },
-        { text: `[${time}] INFO: Peer 0x${Math.random().toString(16).slice(2, 6)}...ff connected`, color: "" },
-        { text: `[${time}] FEED: Sentiment score delta +0.02`, color: "text-on-primary-container" }
-      ];
-      setLogs(prev => [...prev.slice(-15), newLogOptions[Math.floor(Math.random() * newLogOptions.length)]]);
-    }, 4000);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs]);
-
-  return (
-    <div 
-      ref={terminalRef}
-      className="bg-on-background text-primary-fixed-dim p-4 rounded border border-outline font-data-mono text-[11px] h-48 overflow-y-auto custom-scrollbar terminal-glow scroll-smooth"
-    >
-      <div className="flex items-center justify-between mb-2 opacity-50 sticky top-0 bg-on-background py-1">
-        <span>SYSTEM LOG v4.2.1</span>
-        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-secondary rounded-full animate-pulse"></span> LIVE</span>
-      </div>
-      {logs.map((log, i) => (
-        <p key={i} className={`mb-1 ${log.color} opacity-80`}>{log.text}</p>
-      ))}
     </div>
   );
 };
@@ -368,6 +335,10 @@ export default function MarketDetail() {
             <Suspense fallback={<MarketPriceSkeleton />}>
               <MarketPriceSection />
             </Suspense>
+
+            <Suspense fallback={null}>
+              <MarketCommitteeSlot />
+            </Suspense>
             
             <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter">
               <MarketDepth />
@@ -381,7 +352,6 @@ export default function MarketDetail() {
           <div className="col-span-12 lg:col-span-4 space-y-gutter">
             <TradeExecution />
             <OracleInsights />
-            <TerminalLogs />
           </div>
         </div>
       </main>

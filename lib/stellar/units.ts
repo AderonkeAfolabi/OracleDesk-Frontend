@@ -3,6 +3,35 @@ export const USDC_DECIMALS = 7;
 export const USDC_UNIT = 10n ** BigInt(USDC_DECIMALS);
 export const BPS = 10_000n;
 
+export interface AmountUnit {
+  decimals: number;
+  symbol: string;
+}
+
+export const BUNDLE_UNIT: AmountUnit = { decimals: USDC_DECIMALS, symbol: "USDC" };
+
+let activeCollateralUnit: AmountUnit = BUNDLE_UNIT;
+
+function assertAmountUnit(unit: AmountUnit): void {
+  if (!Number.isInteger(unit.decimals) || unit.decimals < 0 || unit.decimals > 18 || !unit.symbol.trim()) {
+    throw new RangeError("Amount unit must have a symbol and between 0 and 18 decimals.");
+  }
+}
+
+export function setActiveCollateralUnit(unit: AmountUnit): void {
+  assertAmountUnit(unit);
+  activeCollateralUnit = { decimals: unit.decimals, symbol: unit.symbol };
+}
+
+export function getActiveCollateralUnit(): AmountUnit {
+  return activeCollateralUnit;
+}
+
+export function amountUnitScale(unit: AmountUnit = activeCollateralUnit): bigint {
+  assertAmountUnit(unit);
+  return 10n ** BigInt(unit.decimals);
+}
+
 /**
  * Floor of `(a * b) / c` in integer arithmetic. Throws RangeError when
  * `a < 0n`, `b < 0n` or `c <= 0n`.
@@ -23,18 +52,46 @@ export function mulDivCeil(a: bigint, b: bigint, c: bigint): bigint {
   return p % c !== 0n ? q + 1n : q;
 }
 
+export type DecimalParseReason = "empty" | "format" | "too-many-decimals";
+
+/** Thrown by `parseDecimalAscii`; `message` is the user-facing English sentence. */
+export class DecimalParseError extends Error {
+  constructor(
+    message: string,
+    readonly reason: DecimalParseReason,
+  ) {
+    super(message);
+    this.name = "DecimalParseError";
+  }
+}
+
+/**
+ * The single numeric rule for fixed-point amounts: ASCII digits with an
+ * optional `.` fraction, no signs, exponents or separators, at most `decimals`
+ * fraction digits. Never goes through a float. `parseUsdc` and the
+ * locale-aware parser in `lib/format/locale.ts` both call this.
+ */
+export function parseDecimalAscii(input: string, decimals: number, unit = "USDC"): bigint {
+  const trimmed = input.trim();
+  const match = /^(\d+)(?:\.(\d*))?$/.exec(trimmed) ?? /^()\.(\d+)$/.exec(trimmed);
+  if (!match) throw new DecimalParseError(`Enter an amount like 10 or 2.5`, trimmed === "" ? "empty" : "format");
+  const [, whole, frac = ""] = match;
+  if (frac.length > decimals) throw new DecimalParseError(`${unit} has at most ${decimals} decimal places`, "too-many-decimals");
+  return BigInt(whole || "0") * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, "0") || "0");
+}
+
 /**
  * Parses a decimal USDC string into base units. Accepts "1", "1.5", "0.0000001".
  * Rejects exponents ("1e5"), signs, spaces inside, empty strings and more
  * than 7 decimal places. Never goes through a float.
  */
+export function parseAmount(input: string, unit: AmountUnit = activeCollateralUnit): bigint {
+  assertAmountUnit(unit);
+  return parseDecimalAscii(input, unit.decimals, unit.symbol);
+}
+
 export function parseUsdc(input: string): bigint {
-  const trimmed = input.trim();
-  const match = /^(\d+)(?:\.(\d*))?$/.exec(trimmed) ?? /^()\.(\d+)$/.exec(trimmed);
-  if (!match) throw new Error(`Enter an amount like 10 or 2.5`);
-  const [, whole, frac = ""] = match;
-  if (frac.length > USDC_DECIMALS) throw new Error(`USDC has at most ${USDC_DECIMALS} decimal places`);
-  return BigInt(whole || "0") * USDC_UNIT + BigInt(frac.padEnd(USDC_DECIMALS, "0") || "0");
+  return parseAmount(input);
 }
 
 /** Like parseUsdc but returns null instead of throwing. */
@@ -70,7 +127,18 @@ function formatFixed(
  * `minDecimals` asks for some; `maxDecimals` truncates (never rounds up).
  */
 export function formatUsdc(raw: bigint, opts: { minDecimals?: number; maxDecimals?: number; grouping?: boolean } = {}): string {
-  return formatFixed(raw, USDC_DECIMALS, opts);
+  return formatAmount(raw, activeCollateralUnit, opts);
+}
+
+export function formatAmount(
+  raw: bigint,
+  unit: AmountUnit = activeCollateralUnit,
+  opts: { minDecimals?: number; maxDecimals?: number; grouping?: boolean } = {},
+): string {
+  assertAmountUnit(unit);
+  const maxDecimals = Math.max(0, Math.min(opts.maxDecimals ?? unit.decimals, unit.decimals));
+  const minDecimals = Math.max(0, Math.min(opts.minDecimals ?? 0, maxDecimals));
+  return formatFixed(raw, unit.decimals, { ...opts, minDecimals, maxDecimals });
 }
 
 /**
@@ -119,6 +187,7 @@ export function probabilityToBps(probability: number): bigint {
 /** Share of `amount` given in basis points, rounded down. */
 export const shareOf = (amount: bigint, bps: number | bigint) => (amount * BigInt(bps)) / BPS;
 
+/** @deprecated Use `formatBpsPercent` from `lib/format/locale.ts` (locale-aware, no float division). */
 export const bpsToPercent = (bps: number | bigint, decimals = 1) => `${(Number(bps) / 100).toFixed(decimals)}%`;
 
 export function shortAddress(address: string | null | undefined, lead = 4, tail = 4): string {

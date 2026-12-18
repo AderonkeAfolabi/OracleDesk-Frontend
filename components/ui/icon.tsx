@@ -2,6 +2,7 @@ import type { SVGProps } from "react";
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowDownLeft,
   ArrowLeft,
@@ -62,6 +63,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  ShoppingCart,
   Sliders,
   Sparkles,
   Store,
@@ -141,6 +143,7 @@ export const ICONS = {
   settings: Settings,
   settings_input_component: Sliders,
   shield: Shield,
+  shopping_cart: ShoppingCart,
   smart_toy: Bot,
   south_west: ArrowDownLeft,
   sports_basketball: Trophy,
@@ -156,6 +159,8 @@ export const ICONS = {
   verified_user: ShieldCheck,
   visibility: Eye,
   visibility_off: EyeOff,
+  warning: AlertTriangle,
+  find_match: Search,
   workspace_premium: Award,
 } as const;
 
@@ -165,6 +170,12 @@ export interface IconProps extends Omit<SVGProps<SVGSVGElement>, "name"> {
   name: IconName;
   label?: string;
   filled?: boolean;
+  /**
+   * Mirror horizontally in RTL (`rtl:-scale-x-100`).
+   * Use for navigation-direction icons (`chevron_right`, `arrow_forward`, `arrow_back`).
+   * Do NOT use for value/flow-semantics icons (`trending_up`, `trending_down`, `north_east`, `south_west`).
+   */
+  mirror?: boolean;
   className?: string;
 }
 
@@ -172,6 +183,7 @@ export function Icon({
   name,
   label,
   filled,
+  mirror,
   className,
   ...rest
 }: IconProps) {
@@ -185,7 +197,7 @@ export function Icon({
       aria-label={label}
       role={label ? "img" : undefined}
       focusable="false"
-      className={cn("inline-block shrink-0 size-[1em]", className)}
+      className={cn("inline-block shrink-0 size-[1em]", mirror && "rtl:-scale-x-100", className)}
       fill={filled ? "currentColor" : "none"}
       {...rest}
     />

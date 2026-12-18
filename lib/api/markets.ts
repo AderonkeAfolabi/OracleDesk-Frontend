@@ -1,4 +1,9 @@
-import { apiClient, type ApiRequestOptions } from "./client";
+import { apiClient, apiPath, type ApiRequestOptions } from "./client";
+import { assertValid, parseSlugId, parseU64, parseUuid } from "@/lib/validation/ids";
+import { parseFreshness, type Freshness } from "./freshness";
+
+const marketId = (id: string) => assertValid(parseUuid(id) ?? parseSlugId(id), "market id");
+const jobId = (id: string) => assertValid(parseUuid(id) ?? parseSlugId(id), "job id");
 
 export type MarketCategory = "FED" | "ECB" | "ELECTION" | "GEOPOLITICAL" | "CRYPTO" | "MACRO" | "SPORTS" | "ENTERTAINMENT" | "POLITICS";
 export type MarketStatus = "PENDING" | "ACTIVE" | "RESOLVING" | "RESOLVED" | "CANCELLED";
@@ -44,6 +49,8 @@ export interface Market {
   metaUri: string | null;
   resolutionHash: string | null;
   resolutionSpec: ResolutionSpec | null;
+  /** Backend indexer stall indicator (#489). Global, not per-market. */
+  indexerStale?: boolean;
   createdAt: string;
   marketUrl?: string | null;
   reasoningTraces?: MarketTracePreview[];
@@ -79,17 +86,23 @@ export interface ListMarketsParams {
 
 export async function listMarkets(params: ListMarketsParams = {}) {
   const { data, meta } = await apiClient.get<Market[]>("/markets", { ...params });
-  return { markets: data, meta: meta as PaginationMeta | undefined };
+  return {
+    markets: data,
+    meta: meta as PaginationMeta | undefined,
+    freshness: parseFreshness(meta) as Freshness | null,
+  };
 }
 
 export async function getMarket(id: string) {
-  const { data } = await apiClient.get<MarketDetail>(`/markets/${id}`);
-  return data;
+  const { data, meta } = await apiClient.get<MarketDetail>(apiPath`/markets/${marketId(id)}`);
+  return Object.assign(data, { freshness: parseFreshness(meta) as Freshness | null });
 }
 
 export async function getMarketByOnChainId(onChainMarketId: string) {
-  const { data } = await apiClient.get<MarketDetail>(`/markets/on-chain/${onChainMarketId}`);
-  return data;
+  const { data, meta } = await apiClient.get<MarketDetail>(
+    apiPath`/markets/on-chain/${assertValid(parseU64(onChainMarketId), "on-chain market id")}`,
+  );
+  return Object.assign(data, { freshness: parseFreshness(meta) as Freshness | null });
 }
 
 export interface ResolutionStatus {
@@ -102,8 +115,8 @@ export interface ResolutionStatus {
   dbStatus: MarketStatus;
 }
 
-export async function getResolution(marketId: string) {
-  const { data } = await apiClient.get<ResolutionStatus>(`/oracle/markets/${marketId}/resolution`);
+export async function getResolution(id: string) {
+  const { data } = await apiClient.get<ResolutionStatus>(apiPath`/oracle/markets/${marketId(id)}/resolution`);
   return data;
 }
 
@@ -162,7 +175,46 @@ export interface GenerationJob {
   hint?: string;
 }
 
-export async function getMarketGenerationStatus(jobId: string, options?: ApiRequestOptions) {
-  const { data } = await apiClient.get<GenerationJob>(`/markets/generation-status/${encodeURIComponent(jobId)}`, undefined, options);
+export async function getMarketGenerationStatus(id: string, options?: ApiRequestOptions) {
+  const { data } = await apiClient.get<GenerationJob>(apiPath`/markets/generation-status/${jobId(id)}`, undefined, options);
   return data;
+}
+
+// ── Market provenance (#479) ──
+import { z } from "zod";
+
+const LinkStatus = z.enum(["VERIFIED", "MISMATCH", "PENDING", "UNAVAILABLE", "NOT_APPLICABLE"]);
+const StrMap = z.record(z.string(), z.string());
+export const ProvenanceLinkSchema = z.object({
+  name: z.string().max(64),
+  status: LinkStatus,
+  reason: z.string().max(2000).optional(),
+  expected: StrMap.optional(),
+  observed: StrMap.optional(),
+  evidence: StrMap.optional(),
+  verifyCommand: z.string().max(4000).optional(),
+});
+export const MarketProvenanceSchema = z.object({
+  marketId: z.string(),
+  onChainMarketId: z.string().nullable(),
+  asOfLedger: z.number().nullable(),
+  inputsDigest: z.string(),
+  links: z.array(ProvenanceLinkSchema).max(32),
+  traces: z.array(z.object({
+    traceId: z.string(),
+    onChainTraceId: z.string().nullable(),
+    links: z.array(ProvenanceLinkSchema).max(8),
+  })).max(500),
+  summary: z.object({ verified: z.number(), mismatched: z.number(), pending: z.number(), unavailable: z.number() }),
+});
+
+export type ProvenanceLink = z.infer<typeof ProvenanceLinkSchema>;
+export type MarketProvenance = z.infer<typeof MarketProvenanceSchema>;
+
+export async function getMarketProvenanceByOnChainId(onChainId: string, options?: ApiRequestOptions) {
+  return apiClient.get(
+    apiPath`/markets/on-chain/${assertValid(parseU64(onChainId), "on-chain market id")}/provenance`,
+    undefined,
+    { ...options, schema: MarketProvenanceSchema },
+  );
 }

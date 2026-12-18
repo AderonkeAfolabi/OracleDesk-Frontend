@@ -10,11 +10,14 @@ import { useGenerateMarket, useMarketGenerationStatus } from "@/lib/hooks/useMar
 import { isTerminalStatus } from "@/lib/hooks/generation-status";
 import { ApiError } from "@/lib/api/client";
 import { UserFacingError } from "@/lib/stellar/errors";
-import { isAdminAddress } from "@/lib/stellar/config";
+import { useAdminPermissions } from "@/lib/admin/useAdminPermissions";
+import { reportError } from "@/lib/observability/report";
+import { shortRef, withOperation } from "@/lib/observability/tracing";
 import { DEFAULTS, serializeDiscovery } from "@/lib/markets/discovery-params";
 import { runsInLastHour, saveJob, useAdminJobs, type StoredJob } from "@/lib/admin/job-store";
 import { completedWithoutChain, elapsedFor, formatElapsed, jobFeed, shortJobId, type JobEventTone } from "@/lib/admin/job-events";
 import { JobStatusChip } from "@/components/admin/job-status-chip";
+import { parseBackendMarketId, parseOnChainMarketId, routes } from "@/lib/routes";
 
 /** Backend limit on POST /markets/generate (per IP; each run calls paid LLM APIs). */
 const RUNS_PER_HOUR = 5;
@@ -65,6 +68,7 @@ export default function AdminCreatePage() {
 
 function AdminCreateContent() {
   const { address, withSession } = useWallet();
+  const { can, isLoading: isPermissionsLoading, isDevelopmentFallback, refetch: refreshPermissions } = useAdminPermissions();
   const generateMarket = useGenerateMarket();
   const { jobs, dismiss } = useAdminJobs(address);
   const [startError, setStartError] = useState<string | null>(null);
@@ -76,27 +80,48 @@ function AdminCreateContent() {
 
   const handleStart = async () => {
     if (!address || starting.current) return;
+    if (!can("markets.generate")) {
+      setStartError("Permission denied: You do not have markets.generate permission.");
+      return;
+    }
     starting.current = true;
     setStartError(null);
-    try {
-      const idempotencyKey = crypto.randomUUID();
-      // Signs in to the backend only now, right before the protected call.
-      const result = await withSession(() => generateMarket.mutateAsync({ idempotencyKey }), "start a market-maker run");
-      saveJob(address, { jobId: result.jobId, lastStatus: "RUNNING", lastSeenAt: Date.now(), startedAt: new Date().toISOString() });
-    } catch (err) {
-      setStartError(describeStartError(err));
-    } finally {
-      starting.current = false;
-    }
+    // Issue #124: one trace across sign-in + generate so support can grep it.
+    await withOperation("generate-market", async (opCtx) => {
+      try {
+        const idempotencyKey = crypto.randomUUID();
+        // Signs in to the backend only now, right before the protected call.
+        const result = await withSession(() => generateMarket.mutateAsync({ idempotencyKey }), "start a market-maker run");
+        saveJob(address, { jobId: result.jobId, lastStatus: "RUNNING", lastSeenAt: Date.now(), startedAt: new Date().toISOString() });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          void refreshPermissions();
+        }
+        reportError(err, { feature: "admin" });
+        setStartError(`${describeStartError(err)} Reference: ${shortRef(opCtx.traceId)}`);
+      } finally {
+        starting.current = false;
+      }
+    });
   };
 
-  // UI gate only; the backend enforces admin rights on /markets/generate.
-  if (!isAdminAddress(address)) {
+  if (isPermissionsLoading) {
+    return (
+      <main className="flex-grow flex items-center justify-center p-gutter">
+        <div className="p-8 text-center text-on-surface-variant font-label-caps animate-pulse">
+          Resolving administrative authorization…
+        </div>
+      </main>
+    );
+  }
+
+  // Gate on admin.read (to view page) and markets.generate (to run actions)
+  if (!can("admin.read") && !can("markets.generate")) {
     return (
       <main className="flex-grow flex items-center justify-center p-gutter">
         <div className="max-w-md w-full text-center space-y-4 bg-white p-10 rounded-xl border border-outline-variant shadow-sm">
           <h2 className="font-headline-md text-headline-md">Access Denied</h2>
-          <p className="text-on-surface-variant">Only OracleDesk admins can start market-maker runs.</p>
+          <p className="text-on-surface-variant">Only OracleDesk admins with market generation permission can start market-maker runs.</p>
           <p className="text-on-surface-variant text-sm font-data-mono break-all">{address}</p>
         </div>
       </main>
@@ -107,6 +132,12 @@ function AdminCreateContent() {
 
   return (
     <main className="flex-grow max-w-container-max-width mx-auto px-gutter py-12 w-full">
+      {isDevelopmentFallback && (
+        <div role="note" className="mb-6 p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg text-amber-700 text-xs flex items-center gap-2">
+          <Icon name="warning" className="text-sm" />
+          <span>DEVELOPMENT FALLBACK: Gated by local environment addresses, not real backend authorization. Never active in production.</span>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-12">
         <div className="lg:col-span-5 space-y-8">
           <div className="space-y-2">
@@ -222,21 +253,27 @@ function JobRow({
 
       {job.question && <p className="font-body-md text-on-surface">{job.question}</p>}
 
-      {job.lastStatus === "COMPLETED" && job.marketId && (
-        <div className="flex flex-wrap items-center gap-4 text-sm">
-          <Link href={`/markets/quick-view?marketId=${encodeURIComponent(job.marketId)}`} className="text-primary font-semibold hover:underline">
-            Open market
-          </Link>
-          {job.onChainMarketId && (
-            <span className="text-on-surface-variant">
-              <Link href={`/market?onChainId=${encodeURIComponent(job.onChainMarketId)}`} className="hover:underline">
-                On-chain #{job.onChainMarketId}
+      {job.lastStatus === "COMPLETED" && job.marketId && (() => {
+        const parsedMarketId = parseBackendMarketId(job.marketId);
+        const parsedChainId = job.onChainMarketId ? parseOnChainMarketId(job.onChainMarketId) : null;
+        return (
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            {parsedMarketId && (
+              <Link href={routes.marketsQuickView({ marketId: parsedMarketId })} className="text-primary font-semibold hover:underline">
+                Open market
               </Link>
-              <SourceTag source="backend" />
-            </span>
-          )}
-        </div>
-      )}
+            )}
+            {parsedChainId && (
+              <span className="text-on-surface-variant">
+                <Link href={routes.market({ onChainId: parsedChainId })} className="hover:underline">
+                  On-chain #{job.onChainMarketId}
+                </Link>
+                <SourceTag source="backend" />
+              </span>
+            )}
+          </div>
+        );
+      })()}
       {completedWithoutChain(job) && (
         <p className="text-sm text-tertiary">
           Created in the database only. The backend is in dry-run mode or on-chain creation failed; check backend logs.
