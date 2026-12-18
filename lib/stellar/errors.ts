@@ -25,6 +25,7 @@ const FRIENDLY: Record<string, string> = {
   SlippageExceeded: "The price moved before your trade went through. Try again or allow more slippage.",
   InsufficientShares: "You don't have enough shares for this sale.",
   InsufficientLiquidity: "There isn't enough liquidity in this market for that amount.",
+  MarketClosing: "This market closes too soon for a transaction to be signed and submitted.",
   MarketTooLarge: "This trade would take the market past its size limit.",
   NothingToRedeem: "You have nothing to redeem in this market.",
   AlreadyClaimed: "This has already been claimed.",
@@ -48,6 +49,7 @@ export interface DescribedError {
   message: string;
   /** Contract error name, e.g. "SlippageExceeded", when known. */
   code?: string;
+  contractErrorNumber?: number;
 }
 
 function textOf(err: unknown): string {

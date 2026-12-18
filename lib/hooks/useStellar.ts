@@ -5,8 +5,16 @@ import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
 import { useWallet } from "@/lib/contexts/WalletContext";
 import { marketCore, reasoningRegistry, token, Outcomes, type OutcomeTag, type Signer } from "@/lib/stellar/clients";
 import { describeError, UserFacingError, type ContractName } from "@/lib/stellar/errors";
-import { collateralOutForShares, priceYesBps } from "@/lib/stellar/generated/fpmm";
-import type { Market as OnChainMarket, Position } from "@/lib/stellar/generated/market-core";
+import { collateralOutForShares, MathError, priceYesBps } from "@/lib/stellar/generated/fpmm";
+import type { Config, Market as OnChainMarket, Position } from "@/lib/stellar/generated/market-core";
+import { readTradeSnapshot, rpcServer, type TradeSnapshot } from "@/lib/stellar/ledger-entries";
+import {
+  preflightBuy,
+  preflightClosingWindow,
+  preflightSell,
+  type Preflight,
+  type PreflightInput,
+} from "@/lib/stellar/preflight";
 import { fetchAndVerifyTrace, type TraceCheck } from "@/lib/stellar/trace";
 import { maxIn, minOut } from "@/lib/stellar/units";
 
@@ -209,6 +217,57 @@ function useInvalidateAfterTrade() {
   };
 }
 
+export async function fetchTradePreflightInput(
+  marketId: bigint,
+  holder: string,
+): Promise<PreflightInput & { snapshot: TradeSnapshot }> {
+  const server = rpcServer();
+  const [snapshot, config, latest] = await Promise.all([
+    readTradeSnapshot(marketId, holder, server),
+    fetchMarketConfig(),
+    server.getLatestLedger(),
+  ]);
+  const archived = (liveUntil: number | null) => liveUntil !== null && liveUntil < snapshot.ledger;
+  const base = {
+    config,
+    ledgerNow: Number(latest.closeTime),
+    snapshot,
+    position: snapshot.position,
+  };
+  if (snapshot.market === null) {
+    try {
+      await fetchOnChainMarket(marketId);
+    } catch (err) {
+      if (err instanceof UserFacingError && err.described.code === "MarketNotFound") {
+        return { ...base, market: null, marketNotFound: true };
+      }
+      throw err;
+    }
+    return { ...base, market: null, marketIsStale: true };
+  }
+  return {
+    ...base,
+    market: snapshot.market,
+    marketIsStale: archived(snapshot.marketLiveUntil),
+    positionIsStale: archived(snapshot.positionLiveUntil),
+  };
+}
+
+async function fetchMarketConfig(): Promise<Config> {
+  return simulated<Config>(await marketCore().get_config());
+}
+
+export function throwPreflight(preflight: Preflight): void {
+  if (preflight.ok !== false) return;
+  const failure = preflight.failures[0];
+  throw new UserFacingError({
+    kind: "contract",
+    code: failure.code,
+    message: failure.message,
+    contractErrorNumber: failure.contractErrorNumber,
+  });
+}
+
 export interface BuyParams {
   marketId: bigint | string;
   outcome: OutcomeTag;
@@ -229,6 +288,9 @@ export function useBuy() {
       const signer = guard();
       if (collateralIn <= 0n) throw new UserFacingError({ kind: "contract", message: "Enter an amount greater than zero." });
       const id = toId(marketId);
+      const input = await fetchTradePreflightInput(id, signer.publicKey);
+      throwPreflight(preflightBuy(input, collateralIn));
+      throwPreflight(preflightClosingWindow(input, 30));
       const quote = simulated<bigint>(
         await marketCore().quote_buy({ market_id: id, outcome: Outcomes[outcome], collateral_in: collateralIn }),
       );
@@ -253,6 +315,7 @@ export interface SellParams {
   /** Exact number of shares to sell. */
   shares: bigint;
   slippageBps: number;
+  mode?: "amount" | "all";
 }
 
 /**
@@ -265,19 +328,34 @@ export function useSell() {
   const guard = useWriteGuard();
   const invalidate = useInvalidateAfterTrade();
   return useMutation({
-    mutationFn: async ({ marketId, outcome, shares, slippageBps }: SellParams) => {
+    mutationFn: async ({ marketId, outcome, shares, slippageBps, mode }: SellParams) => {
       const signer = guard();
       const id = toId(marketId);
-      const { market } = await fetchOnChainMarket(id);
-      const [rSold, rOther] = outcome === "Yes" ? [market.reserve_yes, market.reserve_no] : [market.reserve_no, market.reserve_yes];
-      let collateralOut: bigint;
-      try {
-        collateralOut = collateralOutForShares(rSold, rOther, shares, BigInt(market.fee_bps));
-      } catch {
-        throw new UserFacingError({ kind: "contract", message: "There isn't enough liquidity to sell that many shares." });
+      const input = await fetchTradePreflightInput(id, signer.publicKey);
+      const held = outcome === "Yes" ? input.position.yes : input.position.no;
+      const intendedShares = mode === "all" ? held : shares;
+      let collateralOut = 0n;
+      let mathError: string | undefined;
+      if (input.market) {
+        const [rSold, rOther] =
+          outcome === "Yes"
+            ? [input.market.reserve_yes, input.market.reserve_no]
+            : [input.market.reserve_no, input.market.reserve_yes];
+        try {
+          collateralOut = collateralOutForShares(
+            rSold,
+            rOther,
+            intendedShares,
+            BigInt(input.market.fee_bps),
+          );
+        } catch (err) {
+          mathError = err instanceof MathError ? err.message : "invalid input";
+        }
       }
+      throwPreflight(preflightSell(input, outcome, collateralOut, intendedShares, mathError));
+      throwPreflight(preflightClosingWindow(input, 30));
       // +1 covers the off-chain estimate's rounding; slippage covers price moves.
-      const maxSharesIn = maxIn(shares, slippageBps) + 1n;
+      const maxSharesIn = maxIn(intendedShares, slippageBps) + 1n;
       const tx = await marketCore(signer).sell({
         trader: signer.publicKey,
         market_id: id,

@@ -77,7 +77,7 @@ Everything that needs a browser wallet. Follow [docs/manual-test.md](manual-test
 | Daily-pass payment + backend verification | Needs a wallet and test USDC |
 | Wrong-network label | Needs a wallet on a non-testnet network |
 | Trace shown as **verified** in the UI | Needs a trace whose content is really on IPFS (demo traces use a placeholder CID) |
-| `useSell`, `useRedeem` | Implemented, no UI yet (backlog #01, #02) |
+| `useSell`, `useRedeem` | Implemented with sell preflight before simulation, no UI yet (backlog #01, #02) |
 | x402 per-trace unlock | No client yet (backlog #09); no x402 facilitator is known |
 | CI workflow | Never pushed |
 
