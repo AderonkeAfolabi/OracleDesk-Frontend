@@ -1067,6 +1067,15 @@ export default function PortfolioPage() {
         {!wallet.isConnected && <p className="mt-4 text-sm text-on-surface-variant">Connect a Stellar wallet to scan your positions.</p>}
         {wallet.isWrongNetwork && <p className="mt-4 text-sm text-error">Switch your wallet to {NETWORK_LABEL} to redeem positions.</p>}
         {redeemBatch.error && <p className="mt-4 text-sm text-error" role="alert">{redeemBatch.error}</p>}
+        {redeemBatch.notices.length > 0 && (
+          <div className="mt-4 space-y-2" role="status">
+            {redeemBatch.notices.map((notice) => (
+              <p key={notice.id} className="text-sm text-tertiary">
+                Market #{notice.id}: {notice.error}
+              </p>
+            ))}
+          </div>
+        )}
 
         {redeemBatch.discovery && redeemBatch.discovery.redeemables.some((item) => item.archived) && (
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">

@@ -153,9 +153,13 @@ export function useCopyTrade() {
         }
         try {
           ticket?.assertCurrent();
-          const result = await buy.mutateAsync({ ...input, onSigned: (hash) => {
-            updateOutbox(trader, entry.copyTradeId, { state: "signed", txHash: hash.toLowerCase(), nextAttemptAt: 0 });
-            input.onSigned?.(hash);
+          const result = await buy.mutateAsync({ ...input, onSigned: (hash, signed) => {
+            updateOutbox(trader, entry.copyTradeId, {
+              state: "signed", txHash: hash.toLowerCase(), nextAttemptAt: 0,
+              entrypoint: signed.entrypoint, minSharesOutRaw: signed.minSharesOutRaw,
+              limitPriceBps: signed.limitPriceBps, deadline: signed.deadline, verifier: 2,
+            });
+            input.onSigned?.(hash, signed);
           } });
           updateOutbox(trader, entry.copyTradeId, { state: "signed", txHash: result.txHash, nextAttemptAt: 0,
             lastError: result.txHash ? undefined : "No transaction hash was returned. Check your account history." });

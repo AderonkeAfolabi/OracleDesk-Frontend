@@ -4,6 +4,7 @@ import { settleValue, type Settlement } from "./generated/fpmm";
 import type { Market, Position } from "./generated/market-core";
 import { getIndex } from "./wallet-market-index";
 import type { EntryTtl } from "./ttl";
+import { sha256HexOf } from "./sha256";
 import {
   chunks,
   isMarket,
@@ -20,6 +21,7 @@ import {
 export { marketLedgerKey, positionLedgerKey, LEDGER_ENTRY_CHUNK_SIZE } from "./ledger-entries";
 
 export const REDEEM_ALL_STORAGE_KEY = "oracledesk_redeem_all:";
+export const REDEEM_ALL_V2_PREFIX = "oracledesk_redeem_all:v2:";
 export const MAX_REDEEM_SCAN_MARKETS = 20_000n;
 
 export interface Redeemable {
@@ -47,11 +49,23 @@ export type ItemState =
   | { s: "skipped" }
   | { s: "failed"; error: string };
 
-export interface RedeemAllResume {
+export interface RedeemScope {
+  networkPassphrase: string;
+  marketCore: string;
   holder: string;
+}
+
+export interface RedeemAllResume extends RedeemScope {
+  v: 2;
   ids: string[];
   states: Record<string, ItemState>;
 }
+
+export type ResumeLoad =
+  | { status: "none" }
+  | { status: "ok"; resume: RedeemAllResume }
+  | { status: "mismatch"; stored: Pick<RedeemAllResume, "networkPassphrase" | "marketCore"> }
+  | { status: "legacy"; notices: Array<{ id: string; hash?: string; error: string }> };
 
 function isItemState(value: unknown): value is ItemState {
   if (!value || typeof value !== "object" || !("s" in value)) return false;
@@ -62,6 +76,10 @@ function isItemState(value: unknown): value is ItemState {
     return typeof state.payout === "bigint" && (state.hash === null || typeof state.hash === "string");
   }
   return state.s === "failed" && typeof state.error === "string";
+}
+
+export function redeemAllKey(s: RedeemScope): string {
+  return `${REDEEM_ALL_V2_PREFIX}${sha256HexOf([new TextEncoder().encode(s.networkPassphrase)]).slice(0, 16)}:${s.marketCore}:${s.holder}`;
 }
 
 export async function discoverRedeemable(
@@ -142,30 +160,80 @@ export async function discoverRedeemable(
   return { redeemables, scannedMarkets, totalMarkets, scanLimited: totalMarkets > scannedMarkets };
 }
 
-export function loadRedeemAllResume(holder: string): RedeemAllResume | null {
-  if (typeof sessionStorage === "undefined") return null;
-  try {
-    const value = sessionStorage.getItem(`${REDEEM_ALL_STORAGE_KEY}${holder}`);
-    if (!value) return null;
-    const parsed: unknown = JSON.parse(value, (key, item: unknown) => {
-      if (key === "payout" && typeof item === "string") return BigInt(item);
-      return item;
-    });
-    if (!parsed || typeof parsed !== "object") throw new Error("Stored redemption progress is malformed.");
-    const resume = parsed as Partial<RedeemAllResume>;
-    if (
-      resume.holder !== holder ||
-      !Array.isArray(resume.ids) ||
-      !resume.ids.every((id) => typeof id === "string" && /^\d+$/.test(id)) ||
-      !resume.states ||
-      typeof resume.states !== "object" ||
-      Array.isArray(resume.states) ||
-      !resume.ids.every((id) => Object.hasOwn(resume.states as object, id)) ||
-      !Object.entries(resume.states).every(([id, state]) => /^\d+$/.test(id) && isItemState(state))
-    ) {
-      throw new Error("Stored redemption progress does not match this wallet.");
+function parseResume(raw: string, scope: RedeemScope): RedeemAllResume {
+  const parsed: unknown = JSON.parse(raw, (key, item: unknown) => {
+    if (key === "payout" && typeof item === "string") return BigInt(item);
+    return item;
+  });
+  if (!parsed || typeof parsed !== "object") throw new Error("Stored redemption progress is malformed.");
+  const resume = parsed as Partial<RedeemAllResume>;
+  if (
+    resume.holder !== scope.holder ||
+    resume.v !== 2 ||
+    typeof resume.networkPassphrase !== "string" ||
+    typeof resume.marketCore !== "string" ||
+    !Array.isArray(resume.ids) ||
+    !resume.ids.every((id) => typeof id === "string" && /^\d+$/.test(id)) ||
+    !resume.states ||
+    typeof resume.states !== "object" ||
+    Array.isArray(resume.states) ||
+    !resume.ids.every((id) => Object.hasOwn(resume.states as object, id)) ||
+    !Object.entries(resume.states).every(([id, state]) => /^\d+$/.test(id) && isItemState(state))
+  ) {
+    throw new Error("Stored redemption progress does not match this wallet.");
+  }
+  return resume as RedeemAllResume;
+}
+
+/** Legacy unscoped records: surface failed/submitting hashes as notices only. */
+function legacyNotices(raw: string): Array<{ id: string; hash?: string; error: string }> {
+  const parsed: unknown = JSON.parse(raw, (key, item: unknown) => {
+    if (key === "payout" && typeof item === "string") return BigInt(item);
+    return item;
+  });
+  if (!parsed || typeof parsed !== "object") return [];
+  const resume = parsed as Partial<RedeemAllResume>;
+  const states = resume.states;
+  if (!states || typeof states !== "object" || Array.isArray(states)) return [];
+  const notices: Array<{ id: string; hash?: string; error: string }> = [];
+  for (const [id, state] of Object.entries(states)) {
+    if (!isItemState(state)) continue;
+    if (state.s === "failed") {
+      notices.push({ id, error: state.error });
+    } else if (state.s === "submitting" && state.hash) {
+      notices.push({
+        id,
+        hash: state.hash,
+        error: `From an earlier session (contract unknown): transaction ${state.hash} may have been submitted. Verify it on Stellar.`,
+      });
     }
-    return resume as RedeemAllResume;
+  }
+  return notices;
+}
+
+export function loadRedeemAllResume(scope: RedeemScope): ResumeLoad {
+  if (typeof sessionStorage === "undefined") return { status: "none" };
+  try {
+    const legacyKey = `${REDEEM_ALL_STORAGE_KEY}${scope.holder}`;
+    const legacy = sessionStorage.getItem(legacyKey);
+    if (legacy !== null) {
+      sessionStorage.removeItem(legacyKey);
+      return { status: "legacy", notices: legacyNotices(legacy) };
+    }
+    const raw = sessionStorage.getItem(redeemAllKey(scope));
+    if (!raw) return { status: "none" };
+    const parsed = parseResume(raw, scope);
+    if (
+      parsed.networkPassphrase !== scope.networkPassphrase ||
+      parsed.marketCore !== scope.marketCore ||
+      parsed.holder !== scope.holder
+    ) {
+      return {
+        status: "mismatch",
+        stored: { networkPassphrase: parsed.networkPassphrase, marketCore: parsed.marketCore },
+      };
+    }
+    return { status: "ok", resume: parsed };
   } catch (error) {
     throw new Error(`Could not restore redemption progress: ${String(error)}`);
   }
@@ -175,7 +243,7 @@ export function saveRedeemAllResume(value: RedeemAllResume): void {
   if (typeof sessionStorage === "undefined") return;
   try {
     sessionStorage.setItem(
-      `${REDEEM_ALL_STORAGE_KEY}${value.holder}`,
+      redeemAllKey(value),
       JSON.stringify(value, (key, item: unknown) => (key === "payout" && typeof item === "bigint" ? item.toString() : item)),
     );
   } catch (error) {

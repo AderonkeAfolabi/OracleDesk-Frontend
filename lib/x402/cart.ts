@@ -8,7 +8,13 @@ import {
   type RequirementsResult,
   type UnlockResult,
 } from "./client";
-import { JournalUnavailableError, type X402Network } from "./recovery";
+import {
+  JournalUnavailableError,
+  REDELIVERABLE_STATES,
+  type JournalEntry,
+  type PaymentJournal,
+  type X402Network,
+} from "./recovery";
 
 /**
  * Unlock cart: pick several locked traces, quote each from its live 402, and
@@ -20,6 +26,7 @@ import { JournalUnavailableError, type X402Network } from "./recovery";
  */
 
 export type CartStatus = "queued" | "quoting" | "ready" | "paying" | "verifying" | "unlocked" | "skipped" | "failed";
+export type PaymentState = "none" | "reserved" | "settled";
 
 export interface CartQuote {
   /** Null when the trace was already free for this wallet (200 without payment). */
@@ -41,6 +48,11 @@ export interface CartItem {
   txHash?: string;
   verification?: TraceCheck["status"];
   paidRaw?: bigint;
+  /** Settled on-chain (or treated as settled) for this run's budget. */
+  committedRaw?: bigint;
+  /** Signed and possibly settling; still counts against the run's spend. */
+  reservedRaw?: bigint;
+  paymentState?: PaymentState;
   /** Paid (or possibly paid) without a verified unlock: show in the receipt for support. */
   needsSupport?: boolean;
 }
@@ -167,6 +179,8 @@ export interface CheckoutDeps {
   confirmedTotalRaw: bigint;
   /** Pauses the run on a price increase until the user chooses. */
   decidePriceChange: (item: CartItem, quotedRaw: bigint, newRaw: bigint) => Promise<PriceChangeChoice>;
+  /** Journal used to derive committed/reserved amounts after a throw. */
+  journal: Pick<PaymentJournal, "findOpen">;
   now?: () => number;
 }
 
@@ -177,6 +191,9 @@ export interface ReceiptLine {
   status: CartStatus;
   quotedRaw: bigint | null;
   paidRaw: bigint;
+  committedRaw?: bigint;
+  reservedRaw?: bigint;
+  paymentState?: PaymentState;
   txHash?: string;
   verification?: TraceCheck["status"];
   reason?: string;
@@ -189,12 +206,50 @@ export interface CheckoutReceipt {
   startedAt: string;
   finishedAt: string;
   totalPaidRaw: bigint;
+  totalReservedRaw: bigint;
   lines: ReceiptLine[];
   needsSupport: boolean;
 }
 
 /** Policy denials that end the run: later items would hit the same limit. */
 const RUN_ENDING_DENIALS = new Set(["over-daily", "over-per-trace", "over-confirmed-total"]);
+
+/**
+ * Derives this run's committed (settled) and reserved (signed, may still settle)
+ * amounts from the unlock result or, on a throw, from the journal entry.
+ */
+export function committedFor(
+  item: CartItem,
+  outcome: { result: UnlockResult } | { error: unknown; entry: JournalEntry | undefined | "unreadable" },
+  runStartedAt: number,
+): Pick<CartItem, "committedRaw" | "reservedRaw" | "paymentState" | "paidRaw"> {
+  if ("result" in outcome) {
+    const r = outcome.result;
+    switch (r.status) {
+      case "unlocked": {
+        // A redelivery of a payment made before this run does not consume this run's budget.
+        if (r.entry && r.entry.createdAt < runStartedAt) return { committedRaw: 0n, reservedRaw: 0n, paymentState: "settled", paidRaw: 0n };
+        return { committedRaw: r.paidRaw, reservedRaw: 0n, paymentState: r.paidRaw > 0n ? "settled" : "none", paidRaw: r.paidRaw };
+      }
+      case "settled-undelivered": {
+        const amt = BigInt(r.entry.amountRaw);
+        return { committedRaw: amt, reservedRaw: 0n, paymentState: "settled", paidRaw: amt };
+      }
+      case "retryable":
+        return { committedRaw: 0n, reservedRaw: BigInt(r.entry.amountRaw), paymentState: "reserved", paidRaw: 0n };
+      default:
+        return { committedRaw: 0n, reservedRaw: 0n, paymentState: "none", paidRaw: 0n };
+    }
+  }
+  const e = outcome.entry;
+  if (e === "unreadable") return { committedRaw: 0n, reservedRaw: item.quote?.amountRaw ?? 0n, paymentState: "reserved", paidRaw: 0n };
+  if (!e || e.createdAt < runStartedAt) return { committedRaw: 0n, reservedRaw: 0n, paymentState: "none", paidRaw: 0n };
+  if (e.state === "delivered" || e.state === "settled-undelivered")
+    return { committedRaw: BigInt(e.amountRaw), reservedRaw: 0n, paymentState: "settled", paidRaw: BigInt(e.amountRaw) };
+  if (REDELIVERABLE_STATES.includes(e.state))
+    return { committedRaw: 0n, reservedRaw: BigInt(e.amountRaw), paymentState: "reserved", paidRaw: 0n };
+  return { committedRaw: 0n, reservedRaw: 0n, paymentState: "none", paidRaw: 0n };
+}
 
 function settledItem(item: CartItem, result: UnlockResult): CartItem {
   switch (result.status) {
@@ -241,9 +296,12 @@ export async function runCheckout(
   signal: AbortSignal,
 ): Promise<CheckoutReceipt> {
   const now = deps.now ?? Date.now;
-  const startedAt = new Date(now()).toISOString();
+  const runStartedAt = now();
+  const startedAt = new Date(runStartedAt).toISOString();
   const done: CartItem[] = [];
-  let spentRaw = 0n;
+  let committedRaw = 0n;
+  let reservedRaw = 0n;
+  const spentRaw = () => committedRaw + reservedRaw;
   let acceptAllIncreases = false;
   let approvedExtraRaw = 0n;
   let stopReason: string | null = null;
@@ -271,34 +329,53 @@ export async function runCheckout(
         return { allow: false, reason: "terms-changed", message: "The payee or asset changed since the quote." };
       }
       const amount = amountOf(requirement);
-      if (amount > quote.amountRaw) {
-        if (!acceptAllIncreases) {
-          current = { ...current, status: "failed", reason: "price-increased" };
-          onUpdate(current);
-          const choice = await deps.decidePriceChange(current, quote.amountRaw, amount);
-          if (choice === "skip") return { allow: false, reason: "price-increased", message: "Skipped after a price increase." };
-          if (choice === "accept-all") acceptAllIncreases = true;
-          current = { ...current, status: "paying", reason: undefined };
-          onUpdate(current);
-        }
-        approvedExtraRaw += amount - quote.amountRaw;
+      const extra = amount > quote.amountRaw ? amount - quote.amountRaw : 0n;
+      if (amount > quote.amountRaw && !acceptAllIncreases) {
+        current = { ...current, status: "failed", reason: "price-increased" };
+        onUpdate(current);
+        const choice = await deps.decidePriceChange(current, quote.amountRaw, amount);
+        if (choice === "skip") return { allow: false, reason: "price-increased", message: "Skipped after a price increase." };
+        if (choice === "accept-all") acceptAllIncreases = true;
+        current = { ...current, status: "paying", reason: undefined };
+        onUpdate(current);
       }
-      if (deps.policy) return deps.policy(requirement, { spentRaw });
-      // Conservative fallback: the item is within its quote (or an increase the user
-      // accepted) by now, and the run stays within the confirmed total plus accepted increases.
-      if (spentRaw + amount > deps.confirmedTotalRaw + approvedExtraRaw) return { allow: false, reason: "over-confirmed-total" };
-      return { allow: true };
+      // Confirmed-total cap is enforced before any policy. `extra` is on both
+      // sides so an accepted increase is not double-counted; it is only added
+      // to `approvedExtraRaw` when the item is actually allowed.
+      if (spentRaw() + amount > deps.confirmedTotalRaw + approvedExtraRaw + extra) {
+        return { allow: false, reason: "over-confirmed-total" };
+      }
+      const decision = deps.policy ? await deps.policy(requirement, { spentRaw: spentRaw() }) : { allow: true as const };
+      if (decision.allow) approvedExtraRaw += extra;
+      return decision;
     };
 
     let next: CartItem;
+    let amounts: Pick<CartItem, "committedRaw" | "reservedRaw" | "paymentState" | "paidRaw">;
     try {
-      next = settledItem(current, await deps.unlock(current, evaluate));
+      const result = await deps.unlock(current, evaluate);
+      next = settledItem(current, result);
+      amounts = committedFor(current, { result }, runStartedAt);
     } catch (error) {
-      if (error instanceof JournalUnavailableError) stopReason = "storage-unavailable";
-      next = { ...current, status: "failed", reason: error instanceof Error ? error.message : "Unlock failed", paidRaw: 0n };
+      let entry: JournalEntry | undefined | "unreadable";
+      try {
+        entry = await deps.journal.findOpen(deps.wallet, deps.network, current.onChainTraceId);
+      } catch {
+        entry = "unreadable";
+      }
+      if (error instanceof JournalUnavailableError || entry === "unreadable") stopReason = "storage-unavailable";
+      amounts = committedFor(current, { error, entry }, runStartedAt);
+      next = {
+        ...current,
+        status: "failed",
+        reason: error instanceof Error ? error.message : "Unlock failed",
+        ...amounts,
+      };
     }
+    committedRaw += amounts.committedRaw ?? 0n;
+    reservedRaw += amounts.reservedRaw ?? 0n;
+    next = { ...next, ...amounts };
     if (next.status === "skipped" && next.reason && RUN_ENDING_DENIALS.has(next.reason)) stopReason = next.reason;
-    spentRaw += next.paidRaw ?? 0n;
     onUpdate(next);
     done.push(next);
   }
@@ -310,6 +387,9 @@ export async function runCheckout(
     status: item.status,
     quotedRaw: item.quote?.amountRaw ?? null,
     paidRaw: item.paidRaw ?? 0n,
+    committedRaw: item.committedRaw,
+    reservedRaw: item.reservedRaw,
+    paymentState: item.paymentState,
     txHash: item.txHash,
     verification: item.verification,
     reason: item.reason,
@@ -320,7 +400,8 @@ export async function runCheckout(
     network: deps.network,
     startedAt,
     finishedAt: new Date(now()).toISOString(),
-    totalPaidRaw: lines.reduce((sum, line) => sum + line.paidRaw, 0n),
+    totalPaidRaw: lines.reduce((sum, line) => sum + (line.committedRaw ?? line.paidRaw), 0n),
+    totalReservedRaw: lines.reduce((sum, line) => sum + (line.reservedRaw ?? 0n), 0n),
     lines,
     needsSupport: lines.some((line) => line.needsSupport),
   };
