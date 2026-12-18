@@ -4,10 +4,10 @@ import { StrKey } from "@stellar/stellar-sdk";
 /** Decimal-string raw amount. JSON numbers are rejected: precision may already be lost. */
 export const rawAmount = z.string().regex(/^\d{1,39}$/, "expected a decimal-string raw amount");
 
-/** Decimal-string signed raw amount (leading `-` allowed). */
-export const signedRawAmount = z
+/** Signed raw amount (NUMERIC(39,0) decimal string). Accepts a leading `-`. */
+export const RawAmountSchema = z
   .string()
-  .regex(/^-?\d{1,39}$/, "expected a signed decimal-string raw amount");
+  .regex(/^-?(0|[1-9]\d{0,38})$/, "raw amount");
 
 /** Decimal-string u64 id (at most 2^64 - 1). */
 export const u64Id = z

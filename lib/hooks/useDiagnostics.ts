@@ -373,3 +373,52 @@ export function useDocumentVisible(): boolean {
   }, []);
   return visible;
 }
+
+export type ReliabilityStatus = "operational" | "degraded" | "down" | "unknown";
+
+export interface ReliabilityInput {
+  rpcMs: number | null;
+  backendMs: number | null;
+  latestLedger: number | null;
+  indexerLedger: number | null;
+  checks: CountCheck[];
+  isLoading?: boolean;
+}
+
+export interface ReliabilityResult {
+  status: ReliabilityStatus;
+  rows: Array<{ label: string; value: string }>;
+}
+
+const RPC_DEGRADED_MS = 2_000;
+const INDEXER_DEGRADED_LAG = 20;
+
+/** Derive a status and measured rows from diagnostics. Never invents values. */
+export function deriveReliability(input: ReliabilityInput): ReliabilityResult {
+  const { rpcMs, backendMs, latestLedger, indexerLedger, checks, isLoading } = input;
+  const lag =
+    latestLedger !== null && indexerLedger !== null ? latestLedger - indexerLedger : null;
+  const anyCheckFail = checks.some((c) => !c.ok && c.chain !== null && c.backend !== null);
+
+  let status: ReliabilityStatus;
+  if (isLoading) status = "unknown";
+  else if (rpcMs === null) status = "down";
+  else if (rpcMs > RPC_DEGRADED_MS || (lag !== null && lag > INDEXER_DEGRADED_LAG) || anyCheckFail)
+    status = "degraded";
+  else status = "operational";
+
+  const rows = [
+    { label: "RPC Latency", value: rpcMs === null ? "—" : `${rpcMs} ms` },
+    { label: "Backend Latency", value: backendMs === null ? "—" : `${backendMs} ms` },
+    { label: "Latest Ledger", value: latestLedger === null ? "—" : String(latestLedger) },
+    { label: "Indexer Lag", value: lag === null ? "—" : `${lag} ledgers` },
+    {
+      label: "Count Checks",
+      value:
+        checks.length === 0
+          ? "—"
+          : `${checks.filter((c) => c.ok).length}/${checks.length} passing`,
+    },
+  ];
+  return { status, rows };
+}

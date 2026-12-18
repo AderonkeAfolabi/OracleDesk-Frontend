@@ -8,7 +8,8 @@ import { RequireWallet } from "@/components/require-wallet";
 import { useWallet } from "@/lib/contexts/WalletContext";
 import { useMarkets } from "@/lib/hooks/useMarkets";
 import { usePlatformStats } from "@/lib/hooks/usePortfolio";
-import { floatUsdcToRaw, formatUsdcDisplay } from "@/lib/format/money";
+import { formatUsdcDisplay } from "@/lib/format/money";
+import { pickRaw } from "@/lib/format/raw";
 import { useAdminPermissions } from "@/lib/admin/useAdminPermissions";
 import { DiagnosticsPanel } from "@/components/admin/diagnostics-panel";
 import { JobStatusChip } from "@/components/admin/job-status-chip";
@@ -280,12 +281,12 @@ function AdminContent() {
           value={
             stats
               ? (() => {
-                  const raw = floatUsdcToRaw(stats.totalCopyVolume);
-                  return raw !== null ? formatUsdcDisplay(raw) : "—";
+                  const p = pickRaw(stats.totalCopyVolumeRaw, stats.totalCopyVolume, "admin.totalCopyVolume");
+                  return p.raw !== null ? (p.approximate ? `≈${formatUsdcDisplay(p.raw)}` : formatUsdcDisplay(p.raw)) : "—";
                 })()
               : "—"
           }
-          change={stats ? "backend record" : undefined}
+          change={stats ? "exact raw" : undefined}
         />
         <AdminStat label="Markets (backend db)" value={stats ? String(stats.marketCount) : "—"} change={stats ? `${stats.onChainMarketCount} on-chain ids` : undefined} />
         <AdminStat label="Users" value={stats ? String(stats.subscriberCount) : "—"} />
@@ -304,14 +305,17 @@ function AdminContent() {
               ) : markets.length > 0 ? (
                 markets.map((m) => {
                   const hasSeed = Boolean(m.seedAmountRaw);
-                  const rawLiq = hasSeed ? BigInt(m.seedAmountRaw!) : floatUsdcToRaw(m.totalLiquidity);
+                  const liq = hasSeed
+                    ? { raw: BigInt(m.seedAmountRaw!), approximate: false }
+                    : pickRaw(null, m.totalLiquidity, "admin.marketLiquidity");
+                  const rawLiq = liq.raw;
                   return (
                     <MarketItem 
                       key={m.id}
                       title={m.question} 
                       status={m.status === 'ACTIVE' ? 'Active' : m.status.charAt(0) + m.status.slice(1).toLowerCase()} 
-                      volume={rawLiq !== null ? formatUsdcDisplay(rawLiq) : "—"}
-                      volumeLabel={hasSeed ? "Liquidity (seed)" : "Liquidity (backend record)"}
+                      volume={rawLiq !== null ? (liq.approximate ? `≈${formatUsdcDisplay(rawLiq)}` : formatUsdcDisplay(rawLiq)) : "—"}
+                      volumeLabel={hasSeed ? "Liquidity (seed)" : liq.approximate ? "Liquidity (approximate)" : "Liquidity (backend record)"}
                     />
                   );
                 })

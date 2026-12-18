@@ -3,6 +3,7 @@ import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 import noAriaInvalidWithoutDescribedbyRule from "./eslint-rules/no-aria-invalid-without-describedby.mjs";
+import noFabricatedDataRule from "./eslint-rules/no-fabricated-data.mjs";
 // React Compiler lint plugin (issue #152). Install with:
 //   npm install --save-dev eslint-plugin-react-compiler
 // When the package is not present the import resolves to null and the rules
@@ -180,6 +181,14 @@ const eslintConfig = defineConfig([
             'CallExpression[callee.object.name="StrKey"][callee.property.name="isValidEd25519PublicKey"]',
           message: "Use <AddressInput> (components/ui/address-input.tsx) instead of raw StrKey.isValidEd25519PublicKey in app/.",
         },
+        {
+          selector: "BinaryExpression[operator='*'] > CallExpression[callee.name='parseFloat']",
+          message: "Do not scale parseFloat by 1e7/10_000_000. Use parseUsdc/tryParseUsdc (lib/stellar/units.ts).",
+        },
+        {
+          selector: "ImportSpecifier[imported.name='floatUsdcToRaw']",
+          message: "Import floatUsdcToRaw only from lib/format/raw.ts via pickRaw. Raw decimal strings are preferred.",
+        },
       ],
     },
   },
@@ -196,6 +205,19 @@ const eslintConfig = defineConfig([
     rules: {
       "rtl-logical/no-physical-classes": "error",
       "a11y-forms/no-aria-invalid-without-describedby": "error",
+    },
+  },
+  {
+    files: ["app/**/*.{ts,tsx}", "components/**/*.{ts,tsx}"],
+    plugins: {
+      "no-fabricated": {
+        rules: {
+          "no-fabricated-data": noFabricatedDataRule,
+        },
+      },
+    },
+    rules: {
+      "no-fabricated/no-fabricated-data": "error",
     },
   },
   {

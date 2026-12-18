@@ -13,11 +13,19 @@ export interface PortfolioSummary {
   correlationRisk: unknown;
   /** treasury.available_capital() read live; null if the read failed. */
   availableCapitalRaw: string | null;
+  /** Exact NAV as a raw decimal string when the backend provides it. */
+  navRaw?: string | null;
+  treasury?: {
+    availableRaw?: string | null;
+    navRaw?: string | null;
+  };
 }
 
 export interface PlatformStats {
   subscriberCount: number;
   totalCopyVolume: number;
+  /** Exact SUM("collateralRaw") as a decimal string. Prefer over totalCopyVolume. */
+  totalCopyVolumeRaw?: string;
   builderFees: number;
   marketCount: number;
   onChainMarketCount: number;
@@ -35,6 +43,13 @@ export interface Position {
   entryPrice: number;
   currentPrice: number | null;
   pnl: number | null;
+  /** Exact NUMERIC(39,0) raws from the Position row. Prefer over size/pnl floats. */
+  costBasisRaw?: string | null;
+  markValueRaw?: string | null;
+  liquidationValueRaw?: string | null;
+  unrealisedPnlRaw?: string | null;
+  realisedPnlRaw?: string | null;
+  feesPaidRaw?: string | null;
   createdAt: string;
   market: {
     question: string;
