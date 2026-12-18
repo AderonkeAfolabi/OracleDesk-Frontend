@@ -3,19 +3,43 @@ import { ApiError, isAuthError } from "@/lib/api/client";
 import { CONTRACTS } from "@/lib/stellar/config";
 import { decodeInvoke, type TxCheck } from "@/lib/stellar/tx-lifecycle";
 
+export interface SignedBuySummary {
+  entrypoint: "buy" | "buy_v2";
+  minSharesOutRaw: string;
+  limitPriceBps?: number;
+  deadline?: string;
+}
+
 export interface CopyBuyExpectation {
   trader: string; onChainMarketId: string; outcome: "Yes" | "No"; collateralInRaw: string;
+  entrypoint?: "buy" | "buy_v2";
+  minSharesOutRaw?: string;
+  limitPriceBps?: number;
+  deadline?: string;
 }
+
+const BUY_ARITY = { buy: 5, buy_v2: 7 } as const;
+
 export function verifyCopyBuy(check: TxCheck, expect: CopyBuyExpectation): "match" | "mismatch" | "pending" | "failed" {
   if (check.kind === "not-found") return "pending";
   if (check.kind === "failed") return "failed";
   const invoke = decodeInvoke(check.envelope);
-  if (!invoke || invoke.contractId !== CONTRACTS.marketCore || invoke.fn !== "buy" || invoke.args.length !== 5) return "mismatch";
+  if (!invoke || invoke.contractId !== CONTRACTS.marketCore) return "mismatch";
+  if (invoke.fn !== "buy" && invoke.fn !== "buy_v2") return "mismatch";
+  if (invoke.args.length !== BUY_ARITY[invoke.fn]) return "mismatch";
+  if (expect.entrypoint && expect.entrypoint !== invoke.fn) return "mismatch";
   try {
-    const [trader, market, outcome, amount] = invoke.args.map((arg) => scValToNative(arg));
-    return trader === expect.trader && BigInt(market) === BigInt(expect.onChainMarketId) &&
-      Array.isArray(outcome) && outcome.length === 1 && outcome[0] === expect.outcome &&
-      BigInt(amount) === BigInt(expect.collateralInRaw) ? "match" : "mismatch";
+    const [trader, market, outcome, amount, minOut, limit, deadline] = invoke.args.map((arg) => scValToNative(arg));
+    if (trader !== expect.trader) return "mismatch";
+    if (BigInt(market) !== BigInt(expect.onChainMarketId)) return "mismatch";
+    if (!Array.isArray(outcome) || outcome.length !== 1 || outcome[0] !== expect.outcome) return "mismatch";
+    if (BigInt(amount) !== BigInt(expect.collateralInRaw)) return "mismatch";
+    if (expect.minSharesOutRaw !== undefined && BigInt(minOut) !== BigInt(expect.minSharesOutRaw)) return "mismatch";
+    if (invoke.fn === "buy_v2") {
+      if (expect.limitPriceBps !== undefined && Number(limit) !== expect.limitPriceBps) return "mismatch";
+      if (expect.deadline !== undefined && BigInt(deadline) !== BigInt(expect.deadline)) return "mismatch";
+    }
+    return "match";
   } catch { return "mismatch"; }
 }
 
@@ -28,6 +52,12 @@ export interface OutboxEntry {
   pausedSessionId?: string | null;
   needsSession?: boolean;
   dismissed?: boolean;
+  /** Signed buy summary recorded at sign time (verifier v2). */
+  entrypoint?: "buy" | "buy_v2";
+  minSharesOutRaw?: string;
+  limitPriceBps?: number;
+  deadline?: string;
+  verifier?: number;
 }
 export const RETENTION_MS = 26 * 60 * 60 * 1000;
 export const MAX_OUTBOX_ENTRIES = 50;
@@ -42,8 +72,18 @@ function validEntry(raw: unknown): raw is OutboxEntry {
     (r.outcome === "Yes" || r.outcome === "No") &&
     ["initiated", "signed", "confirming", "confirmed", "abandoned", "mismatch"].includes(r.state) &&
     (r.txHash === null || (typeof r.txHash === "string" && /^[a-f\d]{64}$/i.test(r.txHash))) &&
-    Number.isFinite(r.createdAt) && Number.isFinite(r.nextAttemptAt) && Number.isInteger(r.attempts) && r.attempts >= 0;
+    Number.isFinite(r.createdAt) && Number.isFinite(r.nextAttemptAt) && Number.isInteger(r.attempts) && r.attempts >= 0 &&
+    (r.entrypoint === undefined || r.entrypoint === "buy" || r.entrypoint === "buy_v2") &&
+    (r.minSharesOutRaw === undefined || (typeof r.minSharesOutRaw === "string" && /^\d+$/.test(r.minSharesOutRaw))) &&
+    (r.deadline === undefined || (typeof r.deadline === "string" && /^\d+$/.test(r.deadline))) &&
+    (r.limitPriceBps === undefined || (Number.isInteger(r.limitPriceBps) && r.limitPriceBps >= 0 && r.limitPriceBps <= 10000));
 }
+
+/** Re-queue false mismatches from older builds (pre-buy_v2 verifier). */
+const migrateStaleMismatch = (e: OutboxEntry): OutboxEntry =>
+  e.state === "mismatch" && (e.verifier ?? 1) < 2 && e.txHash && !e.dismissed
+    ? { ...e, state: "signed", nextAttemptAt: 0, verifier: 2, lastError: "Re-checking this trade with an updated verifier." }
+    : e;
 const EMPTY: readonly OutboxEntry[] = [];
 const memory = new Map<string, readonly OutboxEntry[]>();
 const listeners = new Set<() => void>();
@@ -73,7 +113,7 @@ export function readOutboxFromStorage(address: string): OutboxEntry[] | null {
     return parsed
       .filter(validEntry)
       .slice(-MAX_OUTBOX_ENTRIES)
-      .map((entry) => ({ ...entry, txHash: entry.txHash?.toLowerCase() ?? null }));
+      .map((entry) => migrateStaleMismatch({ ...entry, txHash: entry.txHash?.toLowerCase() ?? null }));
   } catch {
     return null;
   }

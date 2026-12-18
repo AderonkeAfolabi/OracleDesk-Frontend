@@ -59,7 +59,8 @@ import {
 import { describeSubmission } from "@/lib/stellar/errors";
 import { cancelTradeReads, confirmTrade } from "@/lib/stellar/optimistic-cache";
 import { getSubmitQueue } from "@/lib/stellar/submit-queue";
-import { discoverRedeemable, loadRedeemAllResume, saveRedeemAllResume, type ItemState, type RedeemAllResume, type RedeemDiscovery } from "@/lib/stellar/redeem-all";
+import { discoverRedeemable, loadRedeemAllResume, saveRedeemAllResume, redeemAllKey, type ItemState, type RedeemAllResume, type RedeemDiscovery, type RedeemScope, type ResumeLoad } from "@/lib/stellar/redeem-all";
+import type { SignedBuySummary } from "@/lib/copy-trade/outbox";
 import { marketLedgerKey, positionLedgerKey } from "@/lib/stellar/ledger-entries";
 import { prepareRestore } from "@/lib/stellar/ttl";
 import { fetchVerifiedTrace, type VerifiedTrace } from "@/lib/stellar/verified-trace";
@@ -806,7 +807,7 @@ export function useTxRunner(contract: ContractName) {
 
 export interface BuyParams {
   /** Persist the immutable hash after signing and before submission. */
-  onSigned?: (hash: string) => void;
+  onSigned?: (hash: string, signed: SignedBuySummary) => void;
   /** User timing preference; sets the signing window (protocol limits still apply). */
   timing?: TimingMode;
   marketId: bigint | string;
@@ -1282,8 +1283,16 @@ export function useBuy() {
         }
         const quote = prepared.quote!;
         const minSharesOut = BigInt(prepared.intent.min_shares_out);
+        const signedSummary: SignedBuySummary = prepared.intent.limit_price_bps !== undefined
+          ? {
+              entrypoint: "buy_v2",
+              minSharesOutRaw: prepared.intent.min_shares_out,
+              limitPriceBps: Number(prepared.intent.limit_price_bps),
+              deadline: prepared.intent.deadline,
+            }
+          : { entrypoint: "buy", minSharesOutRaw: prepared.intent.min_shares_out };
         const onHash = (hash: string) => {
-          params.onSigned?.(hash);
+          params.onSigned?.(hash, signedSummary);
           tracker.track({ hash, kind: "buy", holder: signer.publicKey, marketId: String(marketId), outcome,
             amounts: { collateralIn: collateralIn.toString(), minSharesOut: minSharesOut.toString() }, networkPassphrase: NETWORK_PASSPHRASE });
         };
@@ -1723,6 +1732,7 @@ export interface RedeemAllController {
   running: boolean;
   restoring: boolean;
   error: string | null;
+  notices: Array<{ id: string; hash?: string; error: string }>;
   scan: () => Promise<void>;
   redeemAll: (review?: PreparedWriteReview) => Promise<void>;
   restoreArchived: (review?: PreparedWriteReview) => Promise<void>;
@@ -1743,6 +1753,7 @@ export function useRedeemAll(): RedeemAllController {
   const [running, setRunning] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notices, setNotices] = useState<Array<{ id: string; hash?: string; error: string }>>([]);
   const statesRef = useRef(states);
   const holderRef = useRef<string | null>(address);
   const runningRef = useRef(false);
@@ -1756,24 +1767,36 @@ export function useRedeemAll(): RedeemAllController {
     cancelRef.current = true;
     let restored: Record<string, ItemState> = {};
     let restoreError: string | null = null;
+    let legacyNotices: Array<{ id: string; hash?: string; error: string }> = [];
     try {
       if (address) {
-        const resume = loadRedeemAllResume(address);
-        restored = Object.fromEntries(
-          Object.entries(resume?.states ?? {}).map(([id, state]) => [
-            id,
-            state.s === "signing"
-              ? { s: "queued" as const }
-              : state.s === "submitting"
-                ? {
-                    s: "failed" as const,
-                    error: state.hash
-                      ? `Transaction ${state.hash} was submitted before this tab closed. Verify it on Stellar before retrying.`
-                      : "The tab closed while the transaction was submitting. Verify the ledger before retrying.",
-                  }
-                : state,
-          ]),
-        );
+        const scope: RedeemScope = {
+          networkPassphrase: NETWORK_PASSPHRASE,
+          marketCore: CONTRACTS.marketCore,
+          holder: address,
+        };
+        const load = loadRedeemAllResume(scope);
+        if (load.status === "ok") {
+          restored = Object.fromEntries(
+            Object.entries(load.resume.states).map(([id, state]) => [
+              id,
+              state.s === "signing"
+                ? { s: "queued" as const }
+                : state.s === "submitting"
+                  ? {
+                      s: "failed" as const,
+                      error: state.hash
+                        ? `Transaction ${state.hash} was submitted before this tab closed. Verify it on Stellar before retrying.`
+                        : "The tab closed while the transaction was submitting. Verify the ledger before retrying.",
+                    }
+                  : state,
+            ]),
+          );
+        } else if (load.status === "legacy") {
+          legacyNotices = load.notices;
+        } else if (load.status === "mismatch") {
+          sessionStorage.removeItem(redeemAllKey(scope));
+        }
       }
     } catch (cause) {
       restoreError = describeError(cause).message;
@@ -1787,17 +1810,29 @@ export function useRedeemAll(): RedeemAllController {
       setScanning(false);
       setStates(restored);
       setStatesHolder(address);
+      setNotices(legacyNotices);
     }, 0);
     return () => window.clearTimeout(reset);
-  }, [address]);
+  }, [address, NETWORK_PASSPHRASE, CONTRACTS.marketCore]);
 
   const commitStates = (holder: string, next: Record<string, ItemState>) => {
     if (holderRef.current !== holder) return;
     statesRef.current = next;
     setStates(next);
     setStatesHolder(holder);
-    const resume: RedeemAllResume = { holder, ids: Object.keys(next), states: next };
-    saveRedeemAllResume(resume);
+    const resume: RedeemAllResume = {
+      v: 2,
+      networkPassphrase: NETWORK_PASSPHRASE,
+      marketCore: CONTRACTS.marketCore,
+      holder,
+      ids: Object.keys(next),
+      states: next,
+    };
+    try {
+      saveRedeemAllResume(resume);
+    } catch (cause) {
+      setError(describeError(cause).message);
+    }
   };
 
   const scan = async () => {
@@ -1812,7 +1847,10 @@ export function useRedeemAll(): RedeemAllController {
       const next = { ...statesRef.current };
       for (const item of result.redeemables) {
         const id = item.marketId.toString();
-        if (!next[id] || next[id].s === "failed") next[id] = { s: "queued" };
+        const prev = next[id];
+        // If discovery still reports a position as redeemable, it was not
+        // redeemed in this contract — re-queue even a restored `redeemed` id.
+        if (!prev || prev.s === "failed" || prev.s === "redeemed") next[id] = { s: "queued" };
       }
       setDiscovery(result);
       setDiscoveryHolder(holder);
@@ -1968,7 +2006,7 @@ export function useRedeemAll(): RedeemAllController {
     cancelRef.current = true;
   };
 
-  return { discovery, states: visibleStates, scanning, running, restoring, error, scan, redeemAll, restoreArchived, retryFailed, skip, cancel };
+  return { discovery, states: visibleStates, scanning, running, restoring, error, notices, scan, redeemAll, restoreArchived, retryFailed, skip, cancel };
 }
 
 /** SEP-41 transfer on the USDC SAC, signed by the connected wallet. */
