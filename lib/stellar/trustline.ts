@@ -7,6 +7,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { rpcServer, token } from "./clients";
+import { accountReserve, additionalReserveFor, readBaseReserve } from "./reserve";
 import { CONTRACTS, NETWORK_PASSPHRASE } from "./config";
 import type { Signer } from "./clients";
 import { describeError, UserFacingError } from "./errors";
@@ -72,31 +73,17 @@ export async function getTrustlineState(account: string, asset: Asset): Promise<
   };
 }
 
-function accountExtensionV1(account: xdr.AccountEntry) {
-  const ext = account.ext();
-  return ext.switch() === 1 ? ext.v1() : null;
-}
-
 export async function reserveCheck(
   address: string,
 ): Promise<{ ok: boolean; spendable: bigint; required: bigint }> {
-  const account = await rpcServer().getAccountEntry(address);
-  const v1 = accountExtensionV1(account);
-  const v2 = v1?.ext().switch() === 2 ? v1.ext().v2() : null;
-  const numSponsoring = BigInt(v2?.numSponsoring() ?? 0);
-  const numSponsored = BigInt(v2?.numSponsored() ?? 0);
-  let baseReserve = 5_000_000n;
-  try {
-    const latest = await rpcServer().getLatestLedger();
-    baseReserve = BigInt(latest.headerXdr.baseReserve());
-  } catch {
-    // Older RPC endpoints may not return ledger headers; Stellar's base reserve is 0.5 XLM.
-  }
-  const minimumBalance =
-    (2n + BigInt(account.numSubEntries()) + numSponsoring - numSponsored) * baseReserve;
-  const sellingLiabilities = BigInt(v1?.liabilities().selling().toString() ?? "0");
-  const spendable = BigInt(account.balance().toString()) - minimumBalance - sellingLiabilities;
-  const required = baseReserve + BigInt(BASE_FEE);
+  const server = rpcServer();
+  const [account, reserve] = await Promise.all([
+    server.getAccountEntry(address),
+    readBaseReserve(server),
+  ]);
+  const accountState = accountReserve(account, reserve.baseReserve);
+  const spendable = accountState.spendable;
+  const required = additionalReserveFor({ newSubentries: 1 }, reserve.baseReserve) + BigInt(BASE_FEE);
   return { ok: spendable >= required, spendable, required };
 }
 

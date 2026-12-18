@@ -46,6 +46,7 @@ export type TxPhase =
   | { name: "awaiting-signature" }
   | { name: "submitting"; hash: string }
   | { name: "pending"; hash: string; sentAt: number; attempts: number }
+  | { name: "stuck"; hash: string; sinceLedger: number; suggestedFee: bigint }
   | { name: "confirmed"; hash: string; ledger: number; returnValue?: xdr.ScVal }
   | { name: "failed"; hash: string | null; error: TxDescribedError }
   | { name: "expired"; hash: string; lastLedgerSeen: number };

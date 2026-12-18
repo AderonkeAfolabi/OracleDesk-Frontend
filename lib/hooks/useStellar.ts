@@ -10,13 +10,14 @@ import type { ContractKey } from "@/lib/stellar/contract-check";
 import { Keypair, scValToNative, TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
 import { useWallet } from "@/lib/contexts/WalletContext";
-import { marketCore, reasoningRegistry, token, Outcomes, type OutcomeTag, type Signer } from "@/lib/stellar/clients";
+import { marketCore, reasoningRegistry, rpcServer, token, Outcomes, type OutcomeTag, type Signer } from "@/lib/stellar/clients";
 import { describeError, UserFacingError, type ContractName } from "@/lib/stellar/errors";
 import { priceYesBps } from "@/lib/stellar/generated/fpmm";
 import type { Market as OnChainMarket, Position } from "@/lib/stellar/generated/market-core";
 import { fetchAndVerifyTrace, type TraceCheck } from "@/lib/stellar/trace";
 import { planSell } from "@/lib/stellar/trade-plan";
 import { minOut } from "@/lib/stellar/units";
+import { accountReserve, decodeAccountEntry, readBaseReserve, type AccountReserve, type BaseReserveSource } from "@/lib/stellar/reserve";
 
 /** Query keys all start with "stellar" so a disconnect can drop them in one go. */
 export const stellarKeys = {
@@ -321,6 +322,7 @@ export function useUsdcBalanceState(owner: ViewedAddress | string | null | undef
 
 export interface AccountReserveState extends AccountReserve {
   funded: boolean;
+  baseReserveSource: BaseReserveSource;
 }
 
 /**
@@ -339,9 +341,11 @@ export function useAccountReserve(address: string | null | undefined) {
           minBalance: 0n,
           sellingLiabilities: 0n,
           spendable: 0n,
+          deficit: 0n,
           subentries: 0,
           sponsoring: 0,
           sponsored: 0,
+          baseReserveSource: "default",
         };
       }
       try {
@@ -359,20 +363,15 @@ export function useAccountReserve(address: string | null | undefined) {
             minBalance: 0n,
             sellingLiabilities: 0n,
             spendable: 0n,
+            deficit: 0n,
             subentries: 0,
             sponsoring: 0,
             sponsored: 0,
+            baseReserveSource: "default",
           };
         }
 
-        let accountEntry: xdr.AccountEntry | null = null;
-        const raw = res.entries[0] as unknown as { val?: xdr.LedgerEntryData; xdr?: string };
-        if (raw.val && typeof raw.val.account === "function") {
-          accountEntry = raw.val.account();
-        } else if (typeof raw.xdr === "string") {
-          const ledgerEntryData = xdr.LedgerEntryData.fromXDR(raw.xdr, "base64");
-          accountEntry = ledgerEntryData.account();
-        }
+        const accountEntry = decodeAccountEntry(res.entries[0]);
 
         if (!accountEntry) {
           return {
@@ -381,17 +380,20 @@ export function useAccountReserve(address: string | null | undefined) {
             minBalance: 0n,
             sellingLiabilities: 0n,
             spendable: 0n,
+            deficit: 0n,
             subentries: 0,
             sponsoring: 0,
             sponsored: 0,
+            baseReserveSource: "default",
           };
         }
 
-        const baseReserve = await fetchBaseReserve();
-        const reserve = spendableXlm(accountEntry, baseReserve);
+        const baseReserve = await readBaseReserve(rpcServer());
+        const reserve = accountReserve(accountEntry, baseReserve.baseReserve);
         return {
           funded: true,
           ...reserve,
+          baseReserveSource: baseReserve.source,
         };
       } catch (err) {
         // Fall back gracefully if account fetch fails
