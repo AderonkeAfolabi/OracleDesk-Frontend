@@ -1494,6 +1494,22 @@ type LpFeeCalls = {
   transfer_lp(args: { market_id: bigint; new_creator: string }): Promise<AssembledTransaction<unknown>>;
 };
 
+/** Reads FeeTerms(marketId) and LpFees(marketId) for the creator panel (#491). */
+export function useLpFees(marketId: bigint | string | null | undefined) {
+  return useQuery({
+    queryKey: ["chain", "lp-fees", NETWORK_PASSPHRASE, marketId ? String(marketId) : null],
+    enabled: marketId !== null && marketId !== undefined && marketCoreSupports("claim_lp_fees"),
+    staleTime: 15_000,
+    queryFn: async () => {
+      const { readLpFees } = await import("@/lib/stellar/lp-fees");
+      return readLpFees(toId(marketId as bigint | string), {
+        server: rpcServer(),
+        spec: marketCore().spec,
+      });
+    },
+  });
+}
+
 export function useClaimLpFees() {
   const guard = useWriteGuard("marketCore");
   const invalidate = useInvalidateAfterTrade();

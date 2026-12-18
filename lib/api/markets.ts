@@ -1,5 +1,6 @@
 import { apiClient, apiPath, type ApiRequestOptions } from "./client";
 import { assertValid, parseSlugId, parseU64, parseUuid } from "@/lib/validation/ids";
+import { parseFreshness, type Freshness } from "./freshness";
 
 const marketId = (id: string) => assertValid(parseUuid(id) ?? parseSlugId(id), "market id");
 const jobId = (id: string) => assertValid(parseUuid(id) ?? parseSlugId(id), "job id");
@@ -48,6 +49,8 @@ export interface Market {
   metaUri: string | null;
   resolutionHash: string | null;
   resolutionSpec: ResolutionSpec | null;
+  /** Backend indexer stall indicator (#489). Global, not per-market. */
+  indexerStale?: boolean;
   createdAt: string;
   marketUrl?: string | null;
   reasoningTraces?: MarketTracePreview[];
@@ -83,19 +86,23 @@ export interface ListMarketsParams {
 
 export async function listMarkets(params: ListMarketsParams = {}) {
   const { data, meta } = await apiClient.get<Market[]>("/markets", { ...params });
-  return { markets: data, meta: meta as PaginationMeta | undefined };
+  return {
+    markets: data,
+    meta: meta as PaginationMeta | undefined,
+    freshness: parseFreshness(meta) as Freshness | null,
+  };
 }
 
 export async function getMarket(id: string) {
-  const { data } = await apiClient.get<MarketDetail>(apiPath`/markets/${marketId(id)}`);
-  return data;
+  const { data, meta } = await apiClient.get<MarketDetail>(apiPath`/markets/${marketId(id)}`);
+  return Object.assign(data, { freshness: parseFreshness(meta) as Freshness | null });
 }
 
 export async function getMarketByOnChainId(onChainMarketId: string) {
-  const { data } = await apiClient.get<MarketDetail>(
+  const { data, meta } = await apiClient.get<MarketDetail>(
     apiPath`/markets/on-chain/${assertValid(parseU64(onChainMarketId), "on-chain market id")}`,
   );
-  return data;
+  return Object.assign(data, { freshness: parseFreshness(meta) as Freshness | null });
 }
 
 export interface ResolutionStatus {

@@ -34,6 +34,8 @@ function fallbackDataKeyScVal(key: DataKey): xdr.ScVal {
       ]);
     case "Breaker":
     case "Band":
+    case "FeeTerms":
+    case "LpFees":
       return xdr.ScVal.scvVec([
         xdr.ScVal.scvSymbol(key.tag),
         nativeToScVal(key.values[0], { type: "u64" }),
@@ -68,6 +70,24 @@ export function positionKey(
   contractId: string = CONTRACTS.marketCore,
 ): xdr.LedgerKey {
   return contractDataKey(contractId, dataKeyScVal(spec, { tag: "Position", values: [id, holder] }));
+}
+
+/** Persistent per-market FeeTerms snapshot (#491). */
+export function feeTermsKey(
+  spec: Spec,
+  id: bigint,
+  contractId: string = CONTRACTS.marketCore,
+): xdr.LedgerKey {
+  return contractDataKey(contractId, dataKeyScVal(spec, { tag: "FeeTerms", values: [id] }));
+}
+
+/** Persistent LP-fee balance; missing entry means zero (contract removes it at zero) (#491). */
+export function lpFeesKey(
+  spec: Spec,
+  id: bigint,
+  contractId: string = CONTRACTS.marketCore,
+): xdr.LedgerKey {
+  return contractDataKey(contractId, dataKeyScVal(spec, { tag: "LpFees", values: [id] }));
 }
 
 /** Persistent, immutable per-market breaker configuration. */

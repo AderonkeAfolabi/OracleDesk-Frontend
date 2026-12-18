@@ -3,6 +3,8 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createHealthMonitor, type BackendHealth, type HealthSample, type RpcHealth } from "@/lib/stellar/health";
 import { useRealtimeStatus, type SocketStatus } from "@/lib/realtime/RealtimeProvider";
+import { useIndexerFreshness } from "@/lib/health/indexer-freshness";
+import type { FreshnessState } from "@/lib/api/freshness";
 
 /** One word for the navbar, derived from the three probes. */
 export type OverallHealth = "live" | "degraded" | "offline" | "checking";
@@ -11,6 +13,8 @@ export interface HealthState {
   socket: SocketStatus;
   rpc: RpcHealth;
   backend: BackendHealth;
+  /** Indexer freshness classification; degrades overall when lagging (#489). */
+  indexer: FreshnessState;
   overall: OverallHealth;
   /** Force an immediate re-probe of both paths. */
   retry: () => void;
@@ -42,6 +46,7 @@ export function HealthProvider({ children }: { children: ReactNode }) {
     };
   }, [monitor]);
 
+  const indexer = useIndexerFreshness();
   const checked = sample.rpc.checkedAt > 0 || sample.backend.checkedAt > 0;
   const overall = useMemo<OverallHealth>(() => {
     if (!checked) return "checking";
@@ -50,16 +55,17 @@ export function HealthProvider({ children }: { children: ReactNode }) {
       sample.rpc.status !== "ok" ||
       sample.backend.status !== "ok" ||
       socket === "offline" ||
-      socket === "reconnecting"
+      socket === "reconnecting" ||
+      indexer.kind === "lagging"
     ) {
       return "degraded";
     }
     return "live";
-  }, [sample, socket, checked]);
+  }, [sample, socket, checked, indexer]);
 
   const value = useMemo<HealthState>(
-    () => ({ socket, rpc: sample.rpc, backend: sample.backend, overall, retry: () => monitor.refresh() }),
-    [socket, sample, overall, monitor],
+    () => ({ socket, rpc: sample.rpc, backend: sample.backend, indexer, overall, retry: () => monitor.refresh() }),
+    [socket, sample, indexer, overall, monitor],
   );
 
   return <HealthContext.Provider value={value}>{children}</HealthContext.Provider>;

@@ -2,12 +2,14 @@ import {
   FeeBumpTransaction,
   Keypair,
   SignerKey,
+  StrKey,
   Transaction,
   TransactionBuilder,
   rpc,
   xdr,
 } from "@stellar/stellar-sdk";
 import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
+import { createHash } from "crypto";
 
 /**
  * On-ledger multisig configuration for a classic Stellar account.
@@ -86,6 +88,55 @@ function signerTypeFromKey(key: xdr.SignerKey): MultisigSigner["type"] {
       return "signedPayload";
     default:
       return "ed25519";
+  }
+}
+
+function hintForSigner(s: MultisigSigner): Buffer | null {
+  try {
+    switch (s.type) {
+      case "ed25519":
+        return Keypair.fromPublicKey(s.key).signatureHint();
+      case "preAuthTx":
+        return Buffer.from(StrKey.decodePreAuthTx(s.key)).subarray(-4);
+      case "hashX":
+        return Buffer.from(StrKey.decodeSha256Hash(s.key)).subarray(-4);
+      case "signedPayload": {
+        const payload = StrKey.decodeSignedPayload(s.key);
+        const pkHint = Buffer.from(payload.signerPayload().ed25519()).subarray(-4);
+        const payloadHint = Buffer.from(payload.signerPayload().payload()).subarray(-4);
+        const hint = Buffer.alloc(4);
+        for (let i = 0; i < 4; i++) hint[i] = pkHint[i] ^ payloadHint[i];
+        return hint;
+      }
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function verifySignerSignature(s: MultisigSigner, txHash: Buffer, sigBytes: Buffer): boolean {
+  try {
+    switch (s.type) {
+      case "ed25519":
+        return Keypair.fromPublicKey(s.key).verify(txHash, sigBytes);
+      case "preAuthTx":
+        // A pre-auth signer is satisfied when the tx hash equals the pre-authorized hash.
+        // The accompanying signature bytes are not a cryptographic signature.
+        return Buffer.from(StrKey.decodePreAuthTx(s.key)).equals(txHash);
+      case "hashX":
+        return createHash("sha256").update(sigBytes).digest().equals(Buffer.from(StrKey.decodeSha256Hash(s.key)));
+      case "signedPayload": {
+        const payload = StrKey.decodeSignedPayload(s.key);
+        const ed25519 = StrKey.encodeEd25519PublicKey(payload.signerPayload().ed25519());
+        return Keypair.fromPublicKey(ed25519).verify(Buffer.from(payload.signerPayload().payload()), sigBytes);
+      }
+      default:
+        return false;
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -213,17 +264,18 @@ export function signatureWeight(
     );
   }
   const hash = tx.hash();
-  const edSigners = auth.signers.filter((s) => s.type === "ed25519");
+  // All signer types (ed25519, preAuthTx, hashX, signedPayload) count toward
+  // the threshold, not just ed25519 (#453).
   const hintToKeys = new Map<string, string[]>();
-  for (const s of edSigners) {
-    try {
-      const hint = Keypair.fromPublicKey(s.key).signatureHint().toString("hex");
-      const list = hintToKeys.get(hint) ?? [];
-      list.push(s.key);
-      hintToKeys.set(hint, list);
-    } catch {
-      // A non-G signer key (shouldn't happen for ed25519) is skipped.
-    }
+  const signerByKey = new Map<string, MultisigSigner>();
+  for (const s of auth.signers) {
+    signerByKey.set(s.key, s);
+    const hint = hintForSigner(s);
+    if (!hint) continue;
+    const hex = hint.toString("hex");
+    const list = hintToKeys.get(hex) ?? [];
+    list.push(s.key);
+    hintToKeys.set(hex, list);
   }
   const weightByKey = new Map(auth.signers.map((s) => [s.key, s.weight]));
   const signed = new Set<string>();
@@ -234,26 +286,20 @@ export function signatureWeight(
     const candidates = hintToKeys.get(hintHex) ?? [];
     let matched: string | null = null;
     for (const key of candidates) {
+      const signer = signerByKey.get(key);
+      if (!signer) continue;
       if (signed.has(key)) {
         // Already counted; a second valid sig from the same key still counts once.
         // Treat an exact duplicate as matched so it isn't reported as unknown.
-        try {
-          if (Keypair.fromPublicKey(key).verify(hash, sigBytes)) {
-            matched = key;
-            break;
-          }
-        } catch {
-          // fall through to unknown
-        }
-        continue;
-      }
-      try {
-        if (Keypair.fromPublicKey(key).verify(hash, sigBytes)) {
+        if (verifySignerSignature(signer, hash, sigBytes)) {
           matched = key;
           break;
         }
-      } catch {
-        // Invalid key/signature pair; try the next candidate.
+        continue;
+      }
+      if (verifySignerSignature(signer, hash, sigBytes)) {
+        matched = key;
+        break;
       }
     }
     if (matched) signed.add(matched);
@@ -271,24 +317,18 @@ export function stripUnknownSignatures(
   networkPassphrase: string,
 ): Transaction {
   const hash = tx.hash();
-  const edSigners = auth.signers.filter((s) => s.type === "ed25519");
+  // Keep signatures that match any signer type, not just ed25519 (#453).
   const kept: xdr.DecoratedSignature[] = [];
   for (const dec of tx.signatures ?? []) {
     const hintHex = Buffer.from(dec.hint()).toString("hex");
     const sigBytes = Buffer.from(dec.signature());
     let ok = false;
-    for (const s of edSigners) {
-      try {
-        const kp = Keypair.fromPublicKey(s.key);
-        if (
-          kp.signatureHint().toString("hex") === hintHex &&
-          kp.verify(hash, sigBytes)
-        ) {
-          ok = true;
-          break;
-        }
-      } catch {
-        // ignore
+    for (const s of auth.signers) {
+      const hint = hintForSigner(s);
+      if (!hint || hint.toString("hex") !== hintHex) continue;
+      if (verifySignerSignature(s, hash, sigBytes)) {
+        ok = true;
+        break;
       }
     }
     if (ok) kept.push(dec);

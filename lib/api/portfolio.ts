@@ -1,5 +1,6 @@
 import { apiClient, type ApiRequestOptions } from "./client";
 import type { MarketCategory, SettlementCurrency } from "./markets";
+import { parseFreshness, type Freshness } from "./freshness";
 
 export interface PortfolioSummary {
   totalUsdc: number;
@@ -58,13 +59,13 @@ export interface ListPositionsParams {
 }
 
 export async function getPortfolio(options?: ApiRequestOptions) {
-  const { data } = await apiClient.get<PortfolioSummary>("/portfolio", undefined, options);
-  return data;
+  const { data, meta } = await apiClient.get<PortfolioSummary>("/portfolio", undefined, options);
+  return Object.assign(data, { freshness: parseFreshness(meta) as Freshness | null });
 }
 
 export async function getPositions(params: ListPositionsParams = {}, options?: ApiRequestOptions) {
   const { data, meta } = await apiClient.get<Position[]>("/portfolio/positions", { ...params }, options);
-  return { positions: data, meta };
+  return { positions: data, meta, freshness: parseFreshness(meta) as Freshness | null };
 }
 
 export async function getPlatformStats() {

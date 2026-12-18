@@ -30,7 +30,8 @@ function verdictBadge(verdict: SkewVerdict) {
 }
 
 export default function AdminContractsPage() {
-  const { hasPermission, isLoading: permsLoading } = useAdminPermissions();
+  const { can, isLoading: permsLoading } = useAdminPermissions();
+  const hasPermission = can;
   const { data: integrity, refetch: refetchIntegrity, isFetching: integrityFetching } = useContractIntegrity();
 
   const {
