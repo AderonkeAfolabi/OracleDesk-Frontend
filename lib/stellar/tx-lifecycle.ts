@@ -1,3 +1,4 @@
+import { assertTradeWasm } from "./trade-v2";
 import { Address, rpc, xdr } from "@stellar/stellar-sdk";
 import { rpcServer } from "./clients";
 import type { AssembledTransaction } from "@stellar/stellar-sdk/contract";
@@ -147,6 +148,7 @@ export class TxLifecycle<T> {
     onPrompt?: () => void,
     /** Deadline the transaction was built with; shown as a countdown while signing. */
     deadline?: TransactionDeadline,
+    expectWasm?: string,
   ): Promise<{ value: T; txHash: string; ledger: number }> {
     // 1. Simulating
     this.setPhase({ name: "simulating" });
@@ -163,6 +165,7 @@ export class TxLifecycle<T> {
     // 1.5 Pre-sign integrity freshness check
     try {
       const integritySnapshot = await integrityMonitor.ensureFresh();
+      if (expectWasm) assertTradeWasm(integritySnapshot.executables.marketCore, expectWasm);
       if (integritySnapshot.status === "failed") {
         const described: TxDescribedError = {
           kind: "contract",

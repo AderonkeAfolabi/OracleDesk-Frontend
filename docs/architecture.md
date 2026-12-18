@@ -473,15 +473,19 @@ The frontend verifies that the deployed contracts match the bundled TypeScript b
    - Right before requesting wallet signature (`awaiting-signature`), `ensureFresh()` guarantees that ledger-check age is < 15 seconds, forcing an immediate probe if stale.
    - `IntegrityBanner.tsx` displays live state: `rechecking` (yellow), `failed` (red, with reload/details), or brief `ok` notice on upgrade without blocking normal operations.
 
+### Trade entrypoints
+
+Trade detection caches verified capabilities by network, contract ID, and Wasm hash. RPC failures leave the trade shape unknown. The buy ticket requires explicit consent before retrying with legacy fallback, and legacy transactions show the missing deadline and price protection in review. Prepared trades retain the Wasm hash for review and pre-sign checks.
+
 ### Contract capabilities (`lib/stellar/capabilities.ts`, `lib/stellar/capability-registry.ts`)
 
 Instead of treating any spec difference as a total mismatch, `resolveCapabilities` compares the on-chain `contractspecv0` structurally (function inputs/outputs and all reachable UDTs: structs, unions, ordered enums, and superset-compatible error enums; doc strings and entry order are ignored):
 
 - `match`: fingerprint equals the bundled spec.
-- `compatible`: core capabilities pass while some optional capabilities (`marketCore.buyV2`, `marketCore.splitMerge`, `registry.chainedTraces`, `treasury.vault`, etc.) are missing or incompatible. `IntegrityBanner` shows a quiet expandable info strip and core trading stays enabled.
+- `compatible`: core capabilities pass while some optional capabilities (`marketCore.buyV2`, `marketCore.lp`, `registry.chainedTraces`, `treasury.vault`, etc.) are missing or incompatible. `IntegrityBanner` shows a quiet expandable info strip and core trading stays enabled.
 - `mismatch`: any `core` capability fails.
 
-`useContractCapabilities()` and `getCapabilitySnapshot()` share the React Query cache and `sessionStorage` (`oracledesk_wasm_caps_v1_<wasmHash>_<BUILD_ID>`). `<RequiresCapability cap="..." fallback={...}>` gates optional UI, and `assertCanWrite` enforces `requires?: Capability[]`. Operators can inspect any deployed contract with `node scripts/capabilities-report.mjs --contract <C...> --rpc <url>`.
+`useContractCapabilities()` and the write guard read the live integrity monitor. LP actions, position transfers, and resolver liveness have independent capability entries. Optional writes require verified support and fail closed while the monitor is pending or unchecked. `getCapabilitySnapshot()` exposes a standalone check, and spec results are cached by Wasm hash and build ID. `<RequiresCapability cap="..." fallback={...}>` gates optional UI, and `assertCanWrite` enforces `requires?: Capability[]`. Contract error names come from the verified on-chain spec fingerprint. Reused numbers without a verified mapping are displayed numerically. Operators can inspect any deployed contract with `node scripts/capabilities-report.mjs --contract <C...> --rpc <url>`.
 
 ## Viewed address vs signer (Watch-only mode)
 

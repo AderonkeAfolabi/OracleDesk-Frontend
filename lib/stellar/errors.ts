@@ -6,6 +6,7 @@ import { StrKey } from "@stellar/stellar-sdk";
 import type { rpc } from "@stellar/stellar-sdk";
 import { CONTRACTS, NETWORK_LABEL } from "./config";
 import type { ErrorCode, DescribedErrorKind, ContractCode } from "@/lib/errors/codes";
+import { deployedSpecFingerprint, specErrorTable } from "./spec-errors";
 import { messageFor } from "@/lib/errors/messages";
 
 export type ContractName = "marketCore" | "treasury" | "resolver" | "reasoningRegistry";
@@ -23,6 +24,7 @@ export interface ErrorContext {
   contract?: ContractName;
   simulation?: { error?: string; events?: readonly unknown[] };
   errorResult?: unknown;
+  deployedSpecFingerprint?: string;
 }
 
 export interface DescribedError {
@@ -247,6 +249,14 @@ function describeSdkClass(err: unknown): DescribedError | null {
   return null;
 }
 
+function contractErrorName(contract: ContractName, code: number, fingerprint?: string): string | undefined {
+  const deployedFingerprint = fingerprint ?? deployedSpecFingerprint(contract);
+  if (deployedFingerprint) return specErrorTable(deployedFingerprint)?.get(code);
+  // These two numbers changed meaning between the pinned market-core specs.
+  if (contract === "marketCore" && (code === 23 || code === 24)) return undefined;
+  return TABLES[contract][code]?.message;
+}
+
 /** Turns anything thrown by the SDK, a binding or a wallet into a message for the user. */
 export function describeError(err: unknown, ctxOrContract: ContractName | ErrorContext = "marketCore"): DescribedError {
   if (err instanceof UserFacingError) return err.described;
@@ -340,7 +350,7 @@ export function describeError(err: unknown, ctxOrContract: ContractName | ErrorC
   const attributed = contractErrorFromEvents(ctx.simulation?.events);
   if (attributed) {
     const role: ErrorContract = contractNameFor(attributed.contractId) ?? contract;
-    const name = role === "usdc" ? undefined : TABLES[role as ContractName]?.[attributed.code]?.message;
+    const name = role === "usdc" ? undefined : contractErrorName(role, attributed.code, role === contract ? ctx.deployedSpecFingerprint : undefined);
     return describeContractCode(name, attributed.code, role);
   }
 
@@ -433,7 +443,7 @@ export function describeError(err: unknown, ctxOrContract: ContractName | ErrorC
 
   const code = /Error\(Contract, #(\d+)\)/.exec(text);
   if (code) {
-    const name = TABLES[contract][Number(code[1])]?.message;
+    const name = contractErrorName(contract, Number(code[1]), ctx.deployedSpecFingerprint);
     return describeContractCode(name, Number(code[1]), contract);
   }
 

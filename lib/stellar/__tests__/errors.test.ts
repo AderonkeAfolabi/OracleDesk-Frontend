@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { xdr, type rpc } from "@stellar/stellar-sdk";
 import { classifySequenceError, describeError, describeSubmission } from "../errors";
+import { rememberSpecErrors } from "../spec-errors";
 import { NETWORK_LABEL } from "../config";
 
 describe("describeError", () => {
+  it("uses the verified fingerprint to disambiguate a reused market-core error number", () => {
+    for (const [fingerprint, name] of [["legacy", "Insolvent"], ["develop", "InvalidWiring"]]) {
+      const item = new xdr.ScSpecUdtErrorEnumCaseV0({ doc: "", name, value: 24 });
+      const spec = xdr.ScSpecEntry.scSpecEntryUdtErrorEnumV0(
+        new xdr.ScSpecUdtErrorEnumV0({ doc: "", lib: "", name: "Error", cases: [item] }),
+      );
+      rememberSpecErrors(fingerprint, [spec]);
+      expect(describeError("Error(Contract, #24)", { deployedSpecFingerprint: fingerprint }).code).toBe(name);
+    }
+    expect(describeError("Error(Contract, #24)", { deployedSpecFingerprint: "unknown" }).code)
+      .toBe("ContractError24");
+  });
+
   it("maps market-core contract errors by code", () => {
     const slip = describeError(new Error("HostError: Error(Contract, #12)\nEvent log: ..."));
     expect(slip).toMatchObject({
@@ -53,7 +67,7 @@ describe("describeError", () => {
     const unknownCode = describeError("Error(Contract, #9999)", "marketCore");
     expect(unknownCode.kind).toBe("contract");
     expect(unknownCode.message).toMatch(/error 9999/);
-    expect(unknownCode.code).toBeUndefined();
+    expect(unknownCode.code).toBe("ContractError9999");
   });
 
   it("maps bare contract name through FRIENDLY", () => {

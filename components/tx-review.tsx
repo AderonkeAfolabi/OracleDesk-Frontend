@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import type { BreakerVerdict } from "@/lib/stellar/breaker";
 import type { ReviewModel } from "@/lib/stellar/tx-decode";
 import { bpsToPercent, formatUsdc } from "@/lib/stellar/units";
-import { BUILD_IDENTITY, IDENTITIES, explorerAccount, type IdentityEntry, type IdentityKey } from "@/lib/stellar/config";
+import { BUILD_IDENTITY, CONTRACTS, IDENTITIES, explorerAccount, type IdentityEntry, type IdentityKey } from "@/lib/stellar/config";
 import { addressFingerprint, groupAddress, type AddressFingerprint } from "@/lib/stellar/fingerprint";
 import { formatUsdcDisplay, formatSignedUsdc } from "@/lib/format/money";
 import type { Effect } from "@/lib/stellar/state-changes";
@@ -154,6 +154,11 @@ export function TxReview({ model, changedFrom, confirming = false, effects, effe
                 <dt className="text-sm text-on-surface-variant">Function</dt>
                 <dd className="font-data-mono text-sm">{model.fn}</dd>
               </div>
+              {(model.fn === "buy" || model.fn === "sell") && model.contractId === CONTRACTS.marketCore && (
+                <div role="note" className="rounded border border-outline-variant p-2 text-sm">
+                  No on-chain deadline or price limit
+                </div>
+              )}
               {model.args.map((arg) => (
                 <div key={arg.label} className="grid grid-cols-[9rem_1fr] gap-3">
                   <dt className="text-sm text-on-surface-variant">{arg.label}</dt>
@@ -383,7 +388,7 @@ export function ContractIdentity({ entry, compact = false }: { entry: IdentityEn
           </button>
           {!compact && (
             <a
-              href={explorerAccount(entry.address)}
+              href={explorerAccount(entry.address) ?? undefined}
               target="_blank"
               rel="noopener noreferrer"
               className="text-primary underline hover:text-primary/80"
