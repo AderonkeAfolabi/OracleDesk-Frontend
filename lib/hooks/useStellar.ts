@@ -25,7 +25,6 @@ import { describeError, UserFacingError, type ContractName } from "@/lib/stellar
 import { priceYesBps } from "@/lib/stellar/generated/fpmm";
 import type { Market as OnChainMarket, Position } from "@/lib/stellar/generated/market-core";
 import { fetchAndVerifyTrace, type TraceCheck } from "@/lib/stellar/trace";
-import { planSell } from "@/lib/stellar/trade-plan";
 import { feeBreakdown, fetchBaseReserve, spendableXlm, type AccountReserve, type FeeBreakdown } from "@/lib/stellar/fees";
 import { maxIn, minOut, setActiveCollateralUnit } from "@/lib/stellar/units";
 import { CONTRACTS, NETWORK_LABEL, NETWORK_PASSPHRASE } from "@/lib/stellar/config";
@@ -89,6 +88,7 @@ import { useTxTracker } from "@/lib/stellar/tx-tracker";
 import { useUpdatePending } from "@/lib/pwa/update-context";
 import { useWalletAddress, useWalletNetwork, useWalletSigner } from "@/lib/stellar/WalletProvider";
 import { TxLifecycle } from "@/lib/stellar/tx-lifecycle";
+import type { FootprintTransaction } from "@/lib/stellar/footprint-tx";
 
 export { stellarKeys } from "@/lib/stellar/hooks/keys";
 import { stellarKeys } from "@/lib/stellar/hooks/keys";
@@ -819,7 +819,7 @@ export interface BuyParams {
 }
 
 export interface PreparedWrite {
-  tx: AssembledTransaction<unknown>;
+  tx: AssembledTransaction<unknown> | FootprintTransaction;
   kind: "buy" | "sell" | "redeem" | "usdc-transfer" | "extend-ttl" | "restore";
   contract: ContractName | "usdc" | "none";
   derived: Record<string, { value: bigint; from: string }>;
@@ -1332,7 +1332,78 @@ export type SellParams = {
   shares: bigint;
   mode?: "all" | "shares";
   slippageBps: number;
+  confirmProceedsChanged?: (previous: bigint, next: bigint) => Promise<boolean>;
   review?: PreparedWriteReview;
+}
+
+export interface SellBounds {
+  collateralOut: bigint;
+  maxSharesIn: bigint;
+  shares: bigint;
+  heldShares: bigint;
+  expectedSharesIn: bigint;
+  reserves: { reserveYes: bigint; reserveNo: bigint; feeBps: bigint };
+  closeTime: bigint;
+  ledger: number | null;
+}
+
+export async function resolveSellBounds(
+  marketId: bigint,
+  outcome: OutcomeTag,
+  sharesInput: bigint,
+  mode: "all" | "shares" | undefined,
+  slippageBps: number,
+  holder: string,
+): Promise<SellBounds> {
+  const [view, positionRead] = await Promise.all([
+    fetchOnChainMarketBySimulation(marketId),
+    Promise.resolve(marketCore().get_position({ market_id: marketId, holder })).then(simulatedWithLedger),
+  ]);
+  const position = positionRead.value;
+  const heldShares = outcome === "Yes" ? position.yes : position.no;
+  const shares = mode === "all" ? heldShares : sharesInput;
+  if (shares <= 0n) {
+    throw new UserFacingError({ kind: "contract", code: "InvalidAmount", message: "Enter a share amount greater than zero." });
+  }
+  if (shares > heldShares) {
+    throw new UserFacingError({ kind: "contract", code: "InsufficientShares", message: "You don't have enough shares for this sale." });
+  }
+  const [rSold, rOther] = outcome === "Yes"
+    ? [view.market.reserve_yes, view.market.reserve_no]
+    : [view.market.reserve_no, view.market.reserve_yes];
+  const reserves = {
+    reserveYes: view.market.reserve_yes,
+    reserveNo: view.market.reserve_no,
+    feeBps: BigInt(view.market.fee_bps),
+  };
+  const local = solveSellForShares(rSold, rOther, shares, reserves.feeBps);
+  if ("error" in local) {
+    throw new UserFacingError({
+      kind: "contract",
+      code: local.error === "too-small" ? "InvalidAmount" : "InsufficientLiquidity",
+      message: local.error === "too-small"
+        ? "That's too few shares to sell after fees."
+        : "There isn't enough liquidity to sell that many shares.",
+    });
+  }
+  const quoteAt = async (collateralOut: bigint) => simulated(
+    await marketCore().quote_sell({ market_id: marketId, outcome: Outcomes[outcome], collateral_out: collateralOut }),
+  );
+  const confirmed = await reconcileWithQuote(local, quoteAt);
+  if (confirmed.sharesIn > shares) {
+    throw new UserFacingError({ kind: "contract", code: "InsufficientShares", message: "You don't have enough shares for this sale." });
+  }
+  const maxSharesIn = [maxIn(confirmed.sharesIn, slippageBps), heldShares].reduce((a, b) => a < b ? a : b);
+  return {
+    collateralOut: confirmed.collateralOut,
+    maxSharesIn,
+    shares,
+    heldShares,
+    expectedSharesIn: confirmed.sharesIn,
+    reserves,
+    closeTime: view.market.close_time,
+    ledger: view.ledger ?? positionRead.ledger,
+  };
 }
 
 export function useSell() {
@@ -1361,44 +1432,46 @@ export function useSell() {
       return runQueuedWrite(signer, `Sell ${outcome} on #${marketId}`, dedupeValue("sell", marketId, outcome, params.shares), guard, async () => {
       await requireUsdcTrustline(signer.publicKey);
       const id = toId(marketId);
-      const { market } = await fetchOnChainMarket(id);
-      let plan: { collateralOut: bigint; maxSharesIn: bigint };
-      try {
-        plan = planSell(
-          {
-            reserveYes: market.reserve_yes,
-            reserveNo: market.reserve_no,
-            feeBps: BigInt(market.fee_bps),
-          },
-          outcome,
-          shares,
-          slippageBps
-        );
-      } catch {
-        throw new UserFacingError({ kind: "contract", message: "There isn't enough liquidity to sell that many shares." });
-      }
-      const sellOpts = {
-        closeTime: market.close_time,
-        timeoutInSeconds: timeoutForTiming(params.timing ?? loadSettings(signer.publicKey).timing.mode),
-      };
-      const initial = await prepareSell(
-        signer,
-        { marketId: id, outcome, collateralOut: plan.collateralOut, maxSharesIn: plan.maxSharesIn },
-        sellOpts,
-      );
-      const { prepared } = await reviewPreparedWrite(initial, params.review, () =>
-        prepareSell(
+      const timeoutInSeconds = timeoutForTiming(params.timing ?? loadSettings(signer.publicKey).timing.mode);
+      const buildSell = async () => {
+        const bounds = await resolveSellBounds(id, outcome, shares, params.mode, slippageBps, signer.publicKey);
+        const prepared = await prepareSell(
           signer,
-          { marketId: id, outcome, collateralOut: plan.collateralOut, maxSharesIn: plan.maxSharesIn },
-          sellOpts,
-        ),
-      );
+          { marketId: id, outcome, collateralOut: bounds.collateralOut, maxSharesIn: bounds.maxSharesIn },
+          { closeTime: bounds.closeTime, timeoutInSeconds },
+        );
+        prepared.derived.collateral_out = {
+          value: bounds.collateralOut,
+          from: `solved for ${bounds.shares} shares at ledger ${bounds.ledger ?? "unknown"} (quote_sell ${bounds.expectedSharesIn} shares)`,
+        };
+        prepared.quote = bounds.expectedSharesIn;
+        return { ...prepared, bounds };
+      };
+      const initial = await buildSell();
+      let finalBounds = initial.bounds;
+      const { prepared } = await reviewPreparedWrite(initial, params.review, async () => {
+        const refreshed = await buildSell();
+        if (refreshed.bounds.collateralOut < finalBounds.collateralOut) {
+          const confirmed = await (params.confirmProceedsChanged?.(finalBounds.collateralOut, refreshed.bounds.collateralOut) ?? Promise.resolve(false));
+          if (!confirmed) {
+            throw new UserFacingError({
+              kind: "rejected",
+              errorCode: "sell.SellProceedsDropped",
+              code: "SellProceedsDropped",
+              message: messageFor("sell.SellProceedsDropped"),
+            });
+          }
+        }
+        finalBounds = refreshed.bounds;
+        return refreshed;
+      });
+      finalBounds = (prepared as typeof initial).bounds;
       if (prepared.deadline) {
         const latest = await fetchLatestLedger().catch(() => null);
         if (latest) assertSigningDeadline(prepared.deadline, latest.closeTime);
       }
-      const { value, txHash, ledger } = await send(prepared.tx);
-      return { sharesSold: value, collateralOut: plan.collateralOut, maxSharesIn: plan.maxSharesIn, txHash, ledger, holder: signer.publicKey };
+      const { value, txHash, ledger } = await send(prepared.tx as AssembledTransaction<unknown>);
+      return { sharesSold: value, collateralOut: finalBounds.collateralOut, maxSharesIn: finalBounds.maxSharesIn, txHash, ledger, holder: signer.publicKey };
       });
     },
     onSuccess: async (d, v) => {
@@ -2170,37 +2243,8 @@ async function resolveSellBoundsForMultisig(
   slippageBps: number,
   holder: string,
 ): Promise<{ collateralOut: bigint; maxSharesIn: bigint; shares: bigint }> {
-  const view = await fetchOnChainMarketBySimulation(marketId);
-  const position = simulated(await marketCore().get_position({ market_id: marketId, holder }));
-  const heldShares = outcome === "Yes" ? position.yes : position.no;
-  const shares = mode === "all" ? heldShares : sharesInput;
-  if (shares <= 0n) {
-    throw new UserFacingError({ kind: "contract", code: "InvalidAmount", message: "Enter a share amount greater than zero." });
-  }
-  if (shares > heldShares) {
-    throw new UserFacingError({ kind: "contract", code: "InsufficientShares", message: "You don't have enough shares for this sale." });
-  }
-  const [rSold, rOther] = outcome === "Yes" ? [view.market.reserve_yes, view.market.reserve_no] : [view.market.reserve_no, view.market.reserve_yes];
-  const feeBps = BigInt(view.market.fee_bps);
-  const local = solveSellForShares(rSold, rOther, shares, feeBps);
-  if ("error" in local) {
-    throw new UserFacingError({
-      kind: "contract",
-      code: local.error === "too-small" ? "InvalidAmount" : "InsufficientLiquidity",
-      message:
-        local.error === "too-small"
-          ? "That's too few shares to sell after fees."
-          : "There isn't enough liquidity to sell that many shares.",
-    });
-  }
-  const quoteAt = async (collateralOut: bigint) =>
-    simulated(await marketCore().quote_sell({ market_id: marketId, outcome: Outcomes[outcome], collateral_out: collateralOut }));
-  const confirmed = await reconcileWithQuote(local, quoteAt);
-  if (confirmed.sharesIn > shares) {
-    throw new UserFacingError({ kind: "contract", code: "InsufficientShares", message: "You don't have enough shares for this sale." });
-  }
-  const maxSharesIn = [maxIn(confirmed.sharesIn, slippageBps), heldShares].reduce((a, b) => (a < b ? a : b));
-  return { collateralOut: confirmed.collateralOut, maxSharesIn, shares };
+  const bounds = await resolveSellBounds(marketId, outcome, sharesInput, mode, slippageBps, holder);
+  return { collateralOut: bounds.collateralOut, maxSharesIn: bounds.maxSharesIn, shares: bounds.shares };
 }
 
 /** Reads on-ledger multisig config for an address (signers, thresholds, sequence). */
