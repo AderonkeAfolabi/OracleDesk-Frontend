@@ -93,7 +93,7 @@ export type TimelineEvent =
       ledger: number;
       closedAt: string;
       txHash: string;
-      recipient: string;
+      recipient: string | null;
       amount: bigint;
     }
   | {

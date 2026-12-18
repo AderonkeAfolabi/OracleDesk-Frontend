@@ -1,4 +1,4 @@
-import { xdr, type rpc } from "@stellar/stellar-sdk";
+import { scValToNative, xdr, type rpc } from "@stellar/stellar-sdk";
 import { marketCore, rpcServer, type OutcomeTag } from "./clients";
 import { withRpcPriority } from "./rpc-scheduler";
 import { CONTRACTS, RPC_URL } from "./config";
@@ -34,7 +34,7 @@ export type MarketCoreEvent =
   | { kind: "Trade"; marketId: bigint; trader: string; outcome: OutcomeTag; isBuy: boolean; collateral: bigint; shares: bigint; fee: bigint; reserveYes: bigint; reserveNo: bigint }
   | { kind: "MarketResolved"; marketId: bigint; outcome: "Yes" | "No" | null }
   | { kind: "Redeemed"; marketId: bigint; holder: string; payout: bigint }
-  | { kind: "FeesSwept"; marketId: bigint; recipient: string; amount: bigint };
+  | { kind: "FeesSwept"; marketId: bigint; recipient: string | null; amount: bigint };
 
 export interface EventMeta { id: string; ledger: number; ledgerClosedAt: string; txHash: string }
 export type DecodedEvent = MarketCoreEvent & { meta: EventMeta };
@@ -42,15 +42,33 @@ export type DecodedEvent = MarketCoreEvent & { meta: EventMeta };
 const isBig = (v: unknown): v is bigint => typeof v === "bigint";
 const outcomeOf = (v: unknown): "Yes" | "No" | null | undefined => {
   const tag = (v as { tag?: unknown } | null | undefined)?.tag;
-  return tag === "Yes" || tag === "No" ? tag : v === null || v === undefined ? null : undefined;
+  if (tag === "Yes" || tag === "No") return tag;
+  if (Array.isArray(v) && (v[0] === "Yes" || v[0] === "No")) return v[0];
+  return v === null || v === undefined ? null : undefined;
 };
+
+function decodeFeesSweptCompat(event: rpc.Api.EventResponse, meta: EventMeta): DecodedEvent | null {
+  const topic = event.topic;
+  if (topic.length < 2 || topic[0].switch().name !== "scvSymbol" || topic[0].sym().toString() !== "fees_swept") return null;
+  const marketId = scValToNative(topic[1]);
+  const body = scValToNative(event.value);
+  if (!isBig(marketId) || !body || typeof body !== "object" || Array.isArray(body)) return null;
+  const data = body as Record<string, unknown>;
+  if (!isBig(data.amount)) return null;
+  const recipient = data.recipient === undefined ? null : data.recipient;
+  if (recipient !== null && typeof recipient !== "string") return null;
+  return { kind: "FeesSwept", marketId, recipient, amount: data.amount, meta };
+}
 
 /** Decode one contract event into a typed market-core event, or null for
  * unknown names, wrong contract ids or malformed payloads. */
 export function decodeMarketCoreEvent(event: rpc.Api.EventResponse): DecodedEvent | null {
+  if (event.type !== "contract" || event.contractId?.contractId() !== CONTRACTS.marketCore || !event.inSuccessfulContractCall) return null;
+  const meta: EventMeta = { id: event.id, ledger: event.ledger, ledgerClosedAt: event.ledgerClosedAt, txHash: event.txHash };
+  const compatFees = decodeFeesSweptCompat(event, meta);
+  if (compatFees) return compatFees;
   const decoded = decodeEvent(event);
   if (!decoded) return null;
-  const meta: EventMeta = { id: decoded.id, ledger: decoded.ledger, ledgerClosedAt: decoded.closedAt, txHash: decoded.txHash };
   const d = decoded.data;
   switch (decoded.name) {
     case "MarketCreated":
