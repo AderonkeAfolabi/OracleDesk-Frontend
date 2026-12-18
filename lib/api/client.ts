@@ -242,10 +242,17 @@ export interface ApiResponse<T> {
 export type SessionMode = "cookie" | "bearer";
 const configuredSessionMode = process.env.NEXT_PUBLIC_SESSION_MODE;
 export const SESSION_MODE: SessionMode =
-  configuredSessionMode === "bearer" ? "bearer"
-    : configuredSessionMode === "cookie" ? "cookie"
-      : process.env.NODE_ENV === "test" ? "bearer"
-        : "cookie";
+  configuredSessionMode === "cookie" ? "cookie" : "bearer";
+
+let resolvedSessionMode: SessionMode = SESSION_MODE;
+
+export function getSessionMode(): SessionMode {
+  return resolvedSessionMode;
+}
+
+export function setSessionMode(mode: SessionMode): void {
+  resolvedSessionMode = mode;
+}
 
 const TOKEN_KEY = "oracledesk_token";
 const USER_ID_KEY = "oracledesk_user_id";

@@ -119,10 +119,32 @@ export class WalletInterpreter {
         this.send({ type: "KIT_DISCONNECTED" });
         return;
       case "wallet_changed":
-        if (msg.address && msg.address !== this.deps.storedSessionWallet()) {
-          this.send({ type: "KIT_STATE_UPDATED", address: msg.address, passphrase: null, storedSessionWallet: this.deps.storedSessionWallet() });
+      case "wallet-changed": {
+        if (!msg.address || msg.address === this.deps.storedSessionWallet() || !this.kitPromise) {
+          return;
         }
+        const expectedGen = this.generation;
+        void this.kitPromise
+          .then((kit) => kit.getAddress())
+          .then(
+            (res) => {
+              if (this.generation !== expectedGen) return;
+              const kitAddress = res?.address ?? null;
+              if (kitAddress && kitAddress !== this.deps.storedSessionWallet()) {
+                this.send({
+                  type: "KIT_STATE_UPDATED",
+                  address: kitAddress,
+                  passphrase: null,
+                  storedSessionWallet: this.deps.storedSessionWallet(),
+                });
+              }
+            },
+            () => {
+              // Ignore getAddress failure on cross-tab hint
+            },
+          );
         return;
+      }
       case "auth_session_changed":
         this.send({ type: "SESSION_SYNCED", wallet: msg.address || this.deps.storedSessionWallet() });
         return;
