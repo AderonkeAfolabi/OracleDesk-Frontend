@@ -82,7 +82,7 @@ export const API_ERROR_CODES = [
 ] as const;
 
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
-export type ErrorCode = KindCode | ContractCode | ApiCode;
+export type ErrorCode = KindCode | ContractCode | ApiCode | "sell.SellProceedsDropped";
 
 export const CONTRACT_TABLES: Record<ContractName, Record<number, { message: string }>> = {
   marketCore: MarketCoreErrors,
