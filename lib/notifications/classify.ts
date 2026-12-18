@@ -2,7 +2,7 @@ import { NETWORK_PASSPHRASE } from "@/lib/stellar/config";
 import type { Position } from "@/lib/stellar/generated/market-core";
 import type { ChainEvent } from "@/lib/stellar/events";
 import type { TrackedTx } from "@/lib/stellar/tx-tracker-core";
-import { isTradeEvent, isTraceEvent, isRaw, isHash } from "@/lib/realtime/types";
+import { isTradeEvent, isTraceEvent, isRaw, isHash, type VerifiedPositionExit } from "@/lib/realtime/types";
 import { phaseAt, RESOLUTION_GRACE_SECS } from "@/lib/stellar/resolution-deadline";
 import type { InboxItem } from "./store";
 
@@ -19,6 +19,24 @@ export function classifyTrace(payload: unknown, heldMarketIds: ReadonlySet<strin
   return { ...base(owner, "trace", payload.onChainTraceId, payload.closedAt ? Date.parse(payload.closedAt) : receivedAt),
     marketId: payload.onChainMarketId, txHash: payload.txHash, ledger: payload.ledger,
     data: { traceId: payload.traceId ?? "", onChainTraceId: payload.onChainTraceId, action: payload.action } };
+}
+/**
+ * Classifies a verified agent exit (#475) for a market this wallet still holds.
+ * Holdings are checked at classification time: telling someone to sell shares
+ * they no longer own is noise, so zero YES and zero NO returns null.
+ * The id is `position-exited:<onChainTraceId>`, so repeated deliveries de-duplicate on put.
+ */
+export function classifyPositionExited(
+  exit: VerifiedPositionExit,
+  owner: string,
+  holdings: ReadonlyMap<string, Pick<Position, "yes" | "no">>,
+  receivedAt = Date.now(),
+): InboxItem | null {
+  const held = holdings.get(exit.onChainMarketId);
+  if (!held || held.yes + held.no <= 0n) return null;
+  return { ...base(owner, "position-exited", exit.onChainTraceId, receivedAt),
+    marketId: exit.onChainMarketId,
+    data: { reason: exit.reason, onChainTraceId: exit.onChainTraceId } };
 }
 export function classifyResolved(event: ChainEvent, owner: string, position: Position): InboxItem | null {
   if (event.name !== "MarketResolved" || typeof event.data.market_id !== "bigint" || position.yes + position.no <= 0n || !Number.isFinite(eventTime(event))) return null;

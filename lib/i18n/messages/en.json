@@ -220,7 +220,8 @@
                                 "tx-pending":  "Transaction pending",
                                 "deadline-near":  "Resolution deadline near",
                                 "deadline-passed":  "Resolution deadline passed",
-                                "storage-expiring":  "Storage expiring soon"
+                                "storage-expiring":  "Storage expiring soon",
+                                "position-exited":  "Agent exited a position you copied"
                             },
                   "body":  {
                                "fill":  "{action} {shares} {direction} shares for {amount}.",
@@ -231,7 +232,8 @@
                                "tx-pending":  "{action}: awaiting confirmation.",
                                "deadline-near":  "Resolution deadline approaching for market #{marketId}.",
                                "deadline-passed":  "Resolution deadline passed for market #{marketId}.",
-                               "storage-expiring":  "Storage for {entry} in market #{marketId} expires in about {days, plural, one {# day} other {# days}}. Extend TTL to avoid archival."
+                               "storage-expiring":  "Storage for {entry} in market #{marketId} expires in about {days, plural, one {# day} other {# days}}. Extend TTL to avoid archival.",
+                               "position-exited":  "The agent sold out of its position on market #{marketId} ({reason}). You still hold shares there. Review the market and decide whether to sell."
                            },
                   "filter":  {
                                  "all":  "All",

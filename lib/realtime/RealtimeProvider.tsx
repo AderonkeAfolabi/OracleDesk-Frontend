@@ -9,15 +9,19 @@ import { isStoredTokenExpired } from "@/lib/api/auth";
 import { useUserScope, useUserScopeStore } from "@/lib/query/scope";
 import { createBatcher, type Batch } from "./batch";
 import {
+  isAgentControlChangedEvent,
   isCopyTradeConfirmedEvent,
   isMarketPricePayload,
   isPassExpiringEvent,
   isPaymentConfirmedEvent,
+  isPositionExitedEvent,
   redactPayloadForLog,
   type PassExpiringEvent,
+  type PrivateListenerEvent,
   type PrivateRealtimeEvent,
   type RealtimeEvent,
 } from "./types";
+import { applyControlEvent } from "./agent-control-store";
 import { marketPriceStore, type ProvisionalPrice } from "./market-price-store";
 import { marketRoomRegistry } from "./market-rooms";
 import { routePrivateRealtimeEvent, type ScopeTicket } from "./private-events";
@@ -30,7 +34,7 @@ const RELAY_EVENTS = ["TRADE_EXECUTED", "REASONING_PUBLISHED"] as const;
 type RelayEventName = (typeof RELAY_EVENTS)[number];
 
 type Listener = (batch: Batch<RealtimeEvent>) => void;
-type PrivateListener = (event: PrivateRealtimeEvent, ownerWallet: string) => void;
+type PrivateListener = (event: PrivateListenerEvent, ownerWallet: string) => void;
 
 const Context = createContext<Set<Listener> | null>(null);
 const PrivateContext = createContext<Set<PrivateListener> | null>(null);
@@ -284,6 +288,18 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
         recordAccepted("CATCHUP_COMPLETE");
       });
 
+      // Public broadcast (#475): handled on every connection, authenticated or not.
+      socket.on("AGENT_CONTROL_CHANGED", (payload: unknown) => {
+        if (activeSocket !== socket || disposed) return;
+        if (!isAgentControlChangedEvent(payload)) {
+          recordDropped("AGENT_CONTROL_CHANGED");
+          console.debug("[realtime] dropped invalid AGENT_CONTROL_CHANGED payload");
+          return;
+        }
+        recordAccepted("AGENT_CONTROL_CHANGED");
+        applyControlEvent(payload);
+      });
+
       // Server-side session expiry: keep socket on public events, stop trusting private events,
       // and notify existing re-login flow (do not call unused POST /auth/refresh).
       socket.on("SESSION_EXPIRED", () => {
@@ -306,6 +322,14 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
             setPassExpiring(ev.payload);
             for (const listener of privateListeners) {
               listener(ev, connWallet);
+            }
+          },
+          // Only verified exits, carrying resolved on-chain ids, reach listeners.
+          onPositionExited: (exit) => {
+            if (!connectionAuthenticated || !isCurrentConnection()) return;
+            const verified: PrivateListenerEvent = { type: "POSITION_EXIT_VERIFIED", payload: exit, receivedAt: event.receivedAt };
+            for (const listener of privateListeners) {
+              listener(verified, connWallet);
             }
           },
         });
@@ -342,6 +366,17 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
         }
         recordAccepted("PASS_EXPIRING");
         handlePrivate({ type: "PASS_EXPIRING", payload, receivedAt: Date.now() });
+      });
+
+      socket.on("POSITION_EXITED", (payload: unknown) => {
+        if (!connectionAuthenticated || !isCurrentConnection()) return;
+        if (!isPositionExitedEvent(payload)) {
+          recordDropped("POSITION_EXITED");
+          console.warn("[realtime] dropped invalid POSITION_EXITED payload", redactPayloadForLog(payload));
+          return;
+        }
+        recordAccepted("POSITION_EXITED");
+        handlePrivate({ type: "POSITION_EXITED", payload, receivedAt: Date.now() });
       });
     };
 

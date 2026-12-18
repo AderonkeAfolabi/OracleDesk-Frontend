@@ -15,7 +15,7 @@ import { kindTitleKey, inboxBody, legacyMessageBody } from "@/lib/notifications/
 
 type Filter = "all" | "trades" | "redemptions" | "reasoning" | "transactions";
 const group = (item: InboxItem): Exclude<Filter, "all"> =>
-  item.kind === "fill"
+  item.kind === "fill" || item.kind === "position-exited"
     ? "trades"
     : item.kind === "trace"
       ? "reasoning"
@@ -74,6 +74,11 @@ export default function NotificationsPage() {
               {(() => {
                 const traceId = item.kind === "trace" && item.data.traceId ? parseTraceId(item.data.traceId) : null;
                 return traceId ? <Link className="underline" href={routes.reasoningDetail({ traceId })}>Read reasoning</Link> : null;
+              })()}
+              {(() => {
+                // The user decides whether to sell; nothing is sold automatically (#475).
+                const chainId = item.kind === "position-exited" && item.marketId ? parseOnChainMarketId(item.marketId) : null;
+                return chainId ? <Link className="underline" href={routes.market({ onChainId: chainId })}>Review position and sell</Link> : null;
               })()}
               {item.txHash && <a className="underline" href={explorerTx(item.txHash) ?? undefined} target="_blank" rel="noreferrer">View transaction</a>}
               {item.readAt === null && <button type="button" onClick={() => void inbox.markRead([item.id])} className="underline">{t("inbox.markRead")}</button>}

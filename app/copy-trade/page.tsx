@@ -16,6 +16,8 @@ import { DevProfiler } from "@/lib/dev/profiler";
 import { useTrace } from "@/lib/hooks/useTraces";
 import { useViewedAddress } from "@/lib/hooks/useViewedAddress";
 import { useCopyTrade } from "@/lib/hooks/useCopyTrade";
+import { useAgentControl } from "@/lib/realtime/agent-control-store";
+import { AgentPausedBanner } from "@/components/copy-trade/AgentPausedBanner";
 import { PendingCopyTrades } from "@/components/copy-trade/PendingCopyTrades";
 import { ApiError } from "@/lib/api/client";
 import { userMessage } from "@/lib/errors/display";
@@ -156,6 +158,8 @@ function CopyTradeContent() {
   const reserve = useAccountReserve(address);
   const buy = useCopyTrade();
   const submitQueue = useSubmitQueueState(address);
+  // Live pause state from AGENT_CONTROL_CHANGED since this page connected (#475); null when unknown.
+  const traderPause = useAgentControl("TRADER");
 
   // Allocation as a share of the wallet's USDC balance, in basis points.
   const [allocationBps, setAllocationBps] = useState(1250);
@@ -287,6 +291,10 @@ function CopyTradeContent() {
     : null;
 
   const handleConfirm = async () => {
+    if (traderPause) {
+      setStatusMessage("Copying is disabled while the trading agent is paused.");
+      return;
+    }
     if (!isConnected || !address) {
       setStatusMessage(t("trade.copy.connectToConfirm"));
       void openModal();
@@ -478,6 +486,7 @@ function CopyTradeContent() {
               </div>
             </div>
           </div>
+          {traderPause && <AgentPausedBanner pause={traderPause} />}
 
           <div className="p-6 space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -802,6 +811,7 @@ function CopyTradeContent() {
                   disabled={
                     isSubmitting ||
                     buy.isPending ||
+                    traderPause !== null ||
                     isWatching ||
                     !side ||
                     edgeBlocked ||
