@@ -371,6 +371,15 @@ The home hero shows the most liquid ACTIVE market from the markets feed (`pickFe
 
 `InboxProvider` remounts for each address/network pair, closes its previous database handle, and renders nothing from the previous owner. `oracledesk-inbox` stores deterministic item IDs, read state and the last processed ledger. Duplicate deliveries preserve read state and creation time. The inbox retains 500 items, pruning oldest read items first, and displays the newest 200. Storage failures fall back to memory with a visible notice. Reading a page does not mark anything read; the user explicitly marks one item or all items. Held-market discovery uses the owner's saved fills and already-read position queries; it does not scan all ledger keys or use the treasury agent's portfolio.
 
+### Agent exits and agent controls (#475)
+
+| Event | Room | Guard | Handling |
+| --- | --- | --- | --- |
+| `POSITION_EXITED` | private (user) | `isPositionExitedEvent` | A hint. `routePrivateRealtimeEvent` resolves `exitTraceId` to the backend trace's `onChainTraceId`, reads and hash-checks it with `fetchVerifiedTrace`, requires a `Sell` action, and resolves `marketId` to `onChainMarketId` with `getMarket`. The scope ticket is re-checked after every await. Only a verified exit reaches private listeners, as `POSITION_EXIT_VERIFIED` with on-chain ids. The inbox adds a `position-exited` item (id `position-exited:<onChainTraceId>`) only while the wallet still holds YES or NO shares in that market. Nothing is sold automatically. |
+| `AGENT_CONTROL_CHANGED` | broadcast | `isAgentControlChangedEvent` | Registered on every connection, authenticated or not. `lib/realtime/agent-control-store.ts` keeps one entry per scope and merges at read time: an `ALL` pause overrides scope rows, and an `ALL` resume leaves a scope pause in place. Pauses expire at `until` through a timer. `/copy-trade` shows a banner and disables the copy button while `TRADER` (or `ALL`) is paused. |
+
+The backend has no public agent-status endpoint, so pause state is best-effort: it covers only broadcasts received since the page connected. Unknown state renders nothing rather than "active". `exitTraceId` and `marketId` are backend ids and are never passed to chain helpers directly.
+
 ## RPC endpoints
 
 `RPC_URLS` = `NEXT_PUBLIC_STELLAR_RPC_URL` (primary) + `NEXT_PUBLIC_STELLAR_RPC_URLS`. `lib/stellar/rpc-pool.ts` verifies each endpoint with `getNetwork` (wrong passphrase → never used), probes `getLatestLedger` every 15 s while the tab is visible, and keeps the last 50 samples per endpoint (p50/p95, error rate, 429s with Retry-After back-off, ledger lag). Selection is sticky: it switches only when another endpoint scores ≥30% better on two consecutive probes, or the current one is down/degraded. Write hooks run inside `withPinnedRpc`, so quote, simulate, submit and polling use one endpoint; a failed submission is never resent elsewhere. Reads carry the ledger they were simulated at (quick-view shows "as of ledger N") and an older-ledger result never replaces newer cached data. Single-endpoint setups behave as before.

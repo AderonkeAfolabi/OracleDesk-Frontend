@@ -141,6 +141,7 @@ export interface MessageParamTypes {
   "inbox.body.deadline-near": { marketId: string | number };
   "inbox.body.deadline-passed": { marketId: string | number };
   "inbox.body.storage-expiring": { entry: string | number; marketId: string | number; days: number };
+  "inbox.body.position-exited": { marketId: string | number; reason: string | number };
   "inbox.connectBody": undefined;
   "inbox.connectTitle": undefined;
   "inbox.empty": { filter: string | number };
@@ -166,6 +167,7 @@ export interface MessageParamTypes {
   "inbox.title.deadline-near": undefined;
   "inbox.title.deadline-passed": undefined;
   "inbox.title.storage-expiring": undefined;
+  "inbox.title.position-exited": undefined;
   "inbox.unread": undefined;
   "push.MARKET_RESOLVED.bodyOutcome": { question: string | number; outcome: string | number };
   "push.MARKET_RESOLVED.bodyVoid": { question: string | number };

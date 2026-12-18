@@ -40,10 +40,50 @@ export interface PassExpiringEvent {
   remainingMinutes?: number;
 }
 
+/**
+ * POSITION_EXITED (private, user room). The agent sold out of a position this
+ * follower copied. `exitTraceId` and `marketId` are backend database ids, never
+ * on-chain ids: resolve them before touching chain helpers (#475).
+ */
+export interface PositionExitedEvent {
+  exitTraceId: string;
+  positionId: string;
+  marketId: string;
+  reason: string;
+}
+
+/** Mirrors backend ControlScope = AgentScope | 'ALL'. */
+export type AgentControlScope = "ALL" | "MARKET_MAKER" | "TRADER";
+
+/** AGENT_CONTROL_CHANGED (public broadcast) from agent-controls.service emitChange() (#475). */
+export interface AgentControlChangedEvent {
+  scope: AgentControlScope;
+  paused: boolean;
+  reason: string | null;
+  /** ISO timestamp the pause lifts at, or null for "until an operator resumes it". */
+  until: string | null;
+}
+
+/** A POSITION_EXITED hint after it was confirmed against the anchored exit trace. */
+export interface VerifiedPositionExit {
+  onChainMarketId: string;
+  onChainTraceId: string;
+  reason: string;
+}
+
 export type PrivateRealtimeEvent =
   | { type: "COPY_TRADE_CONFIRMED"; payload: CopyTradeConfirmedEvent; receivedAt: number }
   | { type: "PAYMENT_CONFIRMED"; payload: PaymentConfirmedEvent; receivedAt: number }
-  | { type: "PASS_EXPIRING"; payload: PassExpiringEvent; receivedAt: number };
+  | { type: "PASS_EXPIRING"; payload: PassExpiringEvent; receivedAt: number }
+  | { type: "POSITION_EXITED"; payload: PositionExitedEvent; receivedAt: number };
+
+/**
+ * What private listeners receive. Raw POSITION_EXITED hints never reach
+ * listeners: only exits verified on chain do, as POSITION_EXIT_VERIFIED.
+ */
+export type PrivateListenerEvent =
+  | Exclude<PrivateRealtimeEvent, { type: "POSITION_EXITED" }>
+  | { type: "POSITION_EXIT_VERIFIED"; payload: VerifiedPositionExit; receivedAt: number };
 
 export type RealtimeEvent =
   | { type: "TRADE_EXECUTED"; payload: TradeEvent; receivedAt: number }
@@ -170,6 +210,32 @@ export function isPassExpiringEvent(v: unknown): v is PassExpiringEvent {
     return false;
   }
   return true;
+}
+
+/**
+ * Strict guard for POSITION_EXITED private events (#475).
+ */
+export function isPositionExitedEvent(v: unknown): v is PositionExitedEvent {
+  return (
+    object(v) &&
+    isBoundedString(v.exitTraceId) &&
+    isBoundedString(v.positionId) &&
+    isBoundedString(v.marketId) &&
+    isBoundedString(v.reason, 64)
+  );
+}
+
+/**
+ * Strict guard for AGENT_CONTROL_CHANGED broadcasts (#475). Scope is case-sensitive.
+ */
+export function isAgentControlChangedEvent(v: unknown): v is AgentControlChangedEvent {
+  return (
+    object(v) &&
+    (v.scope === "ALL" || v.scope === "MARKET_MAKER" || v.scope === "TRADER") &&
+    typeof v.paused === "boolean" &&
+    (v.reason === null || isBoundedString(v.reason, 500)) &&
+    (v.until === null || isBoundedIsoDate(v.until))
+  );
 }
 
 /** Redacted summary of a dropped private payload (keys only, never raw values/tokens/addresses). */

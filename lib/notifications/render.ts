@@ -55,6 +55,11 @@ export function inboxBody(item: InboxItem, t: Translator): string {
         marketId: item.marketId ?? "",
         days: Number(d.ttlDays ?? "0"),
       });
+    case "position-exited":
+      return t("inbox.body.position-exited", {
+        marketId: item.marketId ?? "",
+        reason: isolateUntrusted(d.reason ?? ""),
+      });
   }
 }
 

@@ -12,6 +12,8 @@ import {
   type SocketFactory,
 } from "../RealtimeProvider";
 import type { RealtimeEvent } from "../types";
+import { resetAgentControlStore, useAgentControl, type ControlState } from "../agent-control-store";
+import { AgentPausedBanner } from "@/components/copy-trade/AgentPausedBanner";
 
 const WALLET_A = "GCM7WU3RADBCIKBLGPPAEYV5WHASWMEQX6BU524QR3QFWSE7BIWCXAIF";
 const WALLET_B = "GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO";
@@ -227,5 +229,87 @@ describe("RealtimeProvider authentication & private events (Issue #242)", () => 
     for (const call of warnSpy.mock.calls) {
       expect(JSON.stringify(call)).not.toContain("do-not-log");
     }
+  });
+});
+
+describe("AGENT_CONTROL_CHANGED broadcast (#475)", () => {
+  let store: UserScopeStore;
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearAuthSession();
+    resetAgentControlStore();
+    store = new UserScopeStore(new QueryClient());
+  });
+
+  afterEach(() => {
+    resetAgentControlStore();
+    clearAuthSession();
+    vi.restoreAllMocks();
+  });
+
+  it("updates useAgentControl('TRADER') from a broadcast on an unauthenticated socket", () => {
+    const { factory, created } = createFakeSocketFactory();
+    let seen: ControlState | null = null;
+    function Consumer() {
+      seen = useAgentControl("TRADER");
+      return null;
+    }
+
+    render(
+      <UserScopeContext.Provider value={store}>
+        <RealtimeProvider socketFactory={factory}>
+          <Consumer />
+        </RealtimeProvider>
+      </UserScopeContext.Provider>,
+    );
+    expect(created[0].opts?.auth).toBeUndefined();
+    expect(seen).toBeNull();
+
+    act(() => {
+      created[0].emitServer("AGENT_CONTROL_CHANGED", { scope: "TRADER", paused: true, reason: "drawdown", until: null });
+    });
+    expect(seen).toMatchObject({ paused: true, reason: "drawdown", until: null });
+
+    act(() => {
+      created[0].emitServer("AGENT_CONTROL_CHANGED", { scope: "trader", paused: false, reason: null, until: null });
+    });
+    expect(seen).toMatchObject({ paused: true });
+
+    act(() => {
+      created[0].emitServer("AGENT_CONTROL_CHANGED", { scope: "TRADER", paused: false, reason: null, until: null });
+    });
+    expect(seen).toBeNull();
+  });
+
+  it("drops POSITION_EXITED on an unauthenticated socket", () => {
+    const { factory, created } = createFakeSocketFactory();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    render(
+      <UserScopeContext.Provider value={store}>
+        <RealtimeProvider socketFactory={factory}>
+          <div />
+        </RealtimeProvider>
+      </UserScopeContext.Provider>,
+    );
+    act(() => {
+      created[0].emitServer("POSITION_EXITED", { exitTraceId: "t", positionId: 1, marketId: "m", reason: "r" });
+    });
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders the paused banner with reason and expiry as live status", () => {
+    const until = Date.UTC(2026, 9, 21, 10, 10, 0);
+    const { getByTestId, rerender } = render(
+      <AgentPausedBanner pause={{ paused: true, reason: "drawdown", until, receivedAt: 0 }} />,
+    );
+    const banner = getByTestId("agent-paused-banner");
+    expect(banner.getAttribute("role")).toBe("alert");
+    expect(banner.textContent).toContain("Live status");
+    expect(banner.textContent).toContain("The trading agent is paused: drawdown.");
+    expect(banner.textContent).toContain(new Date(until).toLocaleString());
+
+    rerender(<AgentPausedBanner pause={{ paused: true, reason: null, until: null, receivedAt: 0 }} />);
+    expect(getByTestId("agent-paused-banner").textContent).toContain("until an operator resumes it");
   });
 });

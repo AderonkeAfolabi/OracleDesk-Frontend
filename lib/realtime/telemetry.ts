@@ -7,6 +7,8 @@ export type RealtimeEventName =
   | "COPY_TRADE_CONFIRMED"
   | "PAYMENT_CONFIRMED"
   | "PASS_EXPIRING"
+  | "POSITION_EXITED"
+  | "AGENT_CONTROL_CHANGED"
   | "SESSION_EXPIRED"
   | "RESYNC_REQUIRED"
   | "CATCHUP_COMPLETE";
@@ -15,6 +17,7 @@ const PRIVATE_EVENTS: ReadonlySet<RealtimeEventName> = new Set([
   "COPY_TRADE_CONFIRMED",
   "PAYMENT_CONFIRMED",
   "PASS_EXPIRING",
+  "POSITION_EXITED",
 ]);
 
 export interface RealtimeCounters {

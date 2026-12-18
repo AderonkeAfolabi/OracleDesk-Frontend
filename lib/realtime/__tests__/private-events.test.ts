@@ -1,9 +1,11 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  isAgentControlChangedEvent,
   isCopyTradeConfirmedEvent,
   isPassExpiringEvent,
   isPaymentConfirmedEvent,
+  isPositionExitedEvent,
   redactPayloadForLog,
 } from "../types";
 import { routePrivateRealtimeEvent } from "../private-events";
@@ -222,5 +224,158 @@ describe("private realtime hint routing", () => {
     expect(confirmCopy).toHaveBeenCalledTimes(1);
     const claimedCount = [resA, resB].filter((r) => r.status === "triggered" && r.kind === "copy-trade" && r.claimed).length;
     expect(claimedCount).toBe(1);
+  });
+});
+
+describe("POSITION_EXITED and AGENT_CONTROL_CHANGED guards (#475)", () => {
+  it("accepts the backend POSITION_EXITED payload and rejects a numeric positionId", () => {
+    const payload = { exitTraceId: "trace-exit-1", positionId: "pos-1", marketId: "mkt-1", reason: "TAKE_PROFIT" };
+    expect(isPositionExitedEvent(payload)).toBe(true);
+    expect(isPositionExitedEvent({ ...payload, positionId: 42 })).toBe(false);
+    expect(isPositionExitedEvent({ ...payload, exitTraceId: "" })).toBe(false);
+    expect(isPositionExitedEvent({ ...payload, reason: "x".repeat(65) })).toBe(false);
+    expect(isPositionExitedEvent(null)).toBe(false);
+  });
+
+  it("accepts a TRADER pause and rejects a lowercase scope", () => {
+    expect(isAgentControlChangedEvent({ scope: "TRADER", paused: true, reason: "drawdown", until: null })).toBe(true);
+    expect(isAgentControlChangedEvent({ scope: "ALL", paused: false, reason: null, until: "2026-10-21T10:00:00Z" })).toBe(true);
+    expect(isAgentControlChangedEvent({ scope: "trader", paused: true, reason: "drawdown", until: null })).toBe(false);
+    expect(isAgentControlChangedEvent({ scope: "TRADER", paused: "yes", reason: null, until: null })).toBe(false);
+    expect(isAgentControlChangedEvent({ scope: "TRADER", paused: true, reason: null, until: "not-a-date" })).toBe(false);
+    expect(isAgentControlChangedEvent({ scope: "TRADER", paused: true, reason: "x".repeat(501), until: null })).toBe(false);
+  });
+});
+
+describe("POSITION_EXITED routing (#475)", () => {
+  const BACKEND_MARKET = "mkt-backend-1";
+  const payload = { exitTraceId: "trace-exit-1", positionId: "pos-1", marketId: BACKEND_MARKET, reason: "TAKE_PROFIT" };
+  const event = { type: "POSITION_EXITED" as const, payload, receivedAt: 1 };
+
+  function scoped() {
+    const store = new UserScopeStore(new QueryClient());
+    store.resetUserScope({ wallet: WALLET_A, sessionId: "sess-1" }, "signed-in");
+    const scope = store.getSnapshot();
+    return { store, scope, ticket: store.capture(scope) };
+  }
+  const backendTrace = (over: Partial<{ marketId: string; onChainTraceId: string | null }> = {}) => ({
+    marketId: BACKEND_MARKET,
+    onChainTraceId: "77",
+    ...over,
+  });
+  const verifiedTrace = (over: Partial<{ marketId: string; action: string }> = {}) => ({
+    marketId: "12",
+    action: "Sell",
+    check: { status: "verified" as const, content: {}, computedHash: HASH_1 },
+    ...over,
+  });
+
+  it("routes a verified sell exit to listeners with on-chain ids", async () => {
+    const { scope, ticket } = scoped();
+    const onPositionExited = vi.fn();
+    const verifyTrace = vi.fn().mockResolvedValue(verifiedTrace());
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace()),
+      getMarket: vi.fn().mockResolvedValue({ onChainMarketId: "12" }),
+      verifyTrace,
+      onPositionExited,
+    });
+    expect(outcome).toEqual({ status: "triggered", kind: "position-exited", onChainMarketId: "12", onChainTraceId: "77", reason: "TAKE_PROFIT" });
+    expect(verifyTrace).toHaveBeenCalledWith("77", ticket.signal);
+    expect(onPositionExited).toHaveBeenCalledWith({ onChainMarketId: "12", onChainTraceId: "77", reason: "TAKE_PROFIT" });
+  });
+
+  it("ignores an exit trace without onChainTraceId as exit-unanchored", async () => {
+    const { scope, ticket } = scoped();
+    const verifyTrace = vi.fn();
+    const onPositionExited = vi.fn();
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace({ onChainTraceId: null })),
+      getMarket: vi.fn(),
+      verifyTrace,
+      onPositionExited,
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "exit-unanchored" });
+    expect(verifyTrace).not.toHaveBeenCalled();
+    expect(onPositionExited).not.toHaveBeenCalled();
+  });
+
+  it("ignores a verified trace for a different market", async () => {
+    const { scope, ticket } = scoped();
+    const onPositionExited = vi.fn();
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace()),
+      getMarket: vi.fn().mockResolvedValue({ onChainMarketId: "12" }),
+      verifyTrace: vi.fn().mockResolvedValue(verifiedTrace({ marketId: "13" })),
+      onPositionExited,
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "exit-market-mismatch" });
+    expect(onPositionExited).not.toHaveBeenCalled();
+  });
+
+  it("ignores a verified buy trace as exit-action-mismatch", async () => {
+    const { scope, ticket } = scoped();
+    const onPositionExited = vi.fn();
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace()),
+      getMarket: vi.fn().mockResolvedValue({ onChainMarketId: "12" }),
+      verifyTrace: vi.fn().mockResolvedValue(verifiedTrace({ action: "Buy" })),
+      onPositionExited,
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "exit-action-mismatch" });
+    expect(onPositionExited).not.toHaveBeenCalled();
+  });
+
+  it("ignores a trace whose IPFS bytes do not match the on-chain hash", async () => {
+    const { scope, ticket } = scoped();
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace()),
+      getMarket: vi.fn().mockResolvedValue({ onChainMarketId: "12" }),
+      verifyTrace: vi.fn().mockResolvedValue(verifiedTrace({ check: { status: "mismatch", computedHash: HASH_2 } } as never)),
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "exit-unverified" });
+  });
+
+  it("drops the exit when the market has no onChainMarketId", async () => {
+    const { scope, ticket } = scoped();
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace: vi.fn().mockResolvedValue(backendTrace()),
+      getMarket: vi.fn().mockResolvedValue({ onChainMarketId: null }),
+      verifyTrace: vi.fn().mockResolvedValue(verifiedTrace()),
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "exit-market-unanchored" });
+  });
+
+  it("does not fan out when the scope goes stale after getTrace resolves", async () => {
+    const { store, scope, ticket } = scoped();
+    const verifyTrace = vi.fn();
+    const onPositionExited = vi.fn();
+    const getTrace = vi.fn(async () => {
+      store.resetUserScope({ wallet: WALLET_B, sessionId: "sess-2" }, "account-change");
+      return backendTrace();
+    });
+    const outcome = await routePrivateRealtimeEvent(event, {
+      scope,
+      ticket,
+      getTrace,
+      getMarket: vi.fn(),
+      verifyTrace,
+      onPositionExited,
+    });
+    expect(outcome).toEqual({ status: "ignored", reason: "stale-scope" });
+    expect(verifyTrace).not.toHaveBeenCalled();
+    expect(onPositionExited).not.toHaveBeenCalled();
   });
 });

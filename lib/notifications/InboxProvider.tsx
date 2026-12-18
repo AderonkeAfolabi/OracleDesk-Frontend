@@ -10,8 +10,8 @@ import { read } from "@/lib/stellar/typed-call";
 import { decodeEvent, eventTopicFilter, fetchEventRange, type ChainEvent } from "@/lib/stellar/events";
 import type { Position } from "@/lib/stellar/generated/market-core";
 import type { Stamped } from "@/lib/stellar/optimistic";
-import { useRealtimeBatch } from "@/lib/realtime/RealtimeProvider";
-import { classifyTrade, classifyTrace, classifyResolved, classifyRedeemed, classifyTracked, classifyDeadline, classifyStorageExpiring } from "./classify";
+import { usePrivateRealtimeEvents, useRealtimeBatch } from "@/lib/realtime/RealtimeProvider";
+import { classifyTrade, classifyTrace, classifyResolved, classifyRedeemed, classifyTracked, classifyDeadline, classifyStorageExpiring, classifyPositionExited } from "./classify";
 import { ledgerClock } from "@/lib/stellar/ledger-clock";
 import { estimateTtl } from "@/lib/stellar/ttl";
 import { loadSettingsFrom, settingsStorageKey } from "@/lib/settings/settings";
@@ -49,6 +49,8 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
   const store = useRef<Inbox | null>(null);
   const ready = useRef<Promise<Inbox> | null>(null);
   const held = useRef(new Set<string>());
+  /** Last positions read by the poll; fallback when a fresh read fails. */
+  const lastPositions = useRef(new Map<string, Position>());
   const known = useRef(new Set<string>());
   const active = useRef(false);
   const operations = useRef(Promise.resolve());
@@ -122,6 +124,25 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
           await refresh(inbox);
         });
       }
+    } else if (event.type === "POSITION_EXIT_VERIFIED") {
+      const exit = event.payload;
+      void (async () => {
+        // Holdings are checked now, at classification time, not when the hint was sent.
+        const holdings = new Map<string, Position>();
+        try {
+          holdings.set(exit.onChainMarketId, read(await marketCore().get_position({ market_id: BigInt(exit.onChainMarketId), holder: owner })));
+        } catch {
+          const cached = lastPositions.current.get(exit.onChainMarketId);
+          if (cached) holdings.set(exit.onChainMarketId, cached);
+        }
+        const item = classifyPositionExited(exit, owner, holdings, event.receivedAt);
+        if (!item || !active.current) return;
+        await enqueue(async inbox => {
+          await inbox.put([item]);
+          await scheduleRetain(inbox);
+          await refresh(inbox);
+        });
+      })();
     }
   });
 
@@ -159,6 +180,7 @@ function ConnectedInbox({ owner, children }: { owner: string; children: ReactNod
           if (cancelled || document.hidden) return;
           const position = read(await marketCore().get_position({ market_id: BigInt(id), holder: owner }));
           positions.set(id, position);
+          lastPositions.current.set(id, position);
           if (position.yes + position.no > 0n) {
             held.current.add(id);
             const marketTx = await marketCore().get_market({ market_id: BigInt(id) });
