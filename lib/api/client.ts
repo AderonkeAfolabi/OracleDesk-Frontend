@@ -112,25 +112,6 @@ export function runStepUp(req: StepUpRequest): Promise<StepUpResult> {
   return flight;
 }
 
-export class StepUpRequiredError extends ApiError {
-  readonly maxAgeSeconds: number;
-
-  constructor(details: { maxAgeSeconds?: number; reauthenticate?: boolean } = {}) {
-    super({ code: "STEP_UP_REQUIRED", message: messageFor("api.STEP_UP_REQUIRED"), details }, 403);
-    this.name = "StepUpRequiredError";
-    this.maxAgeSeconds = typeof details.maxAgeSeconds === "number" ? details.maxAgeSeconds : lastMaxAgeSeconds;
-  }
-}
-
-export class StepUpCancelledError extends Error {
-  readonly kind = "rejected";
-
-  constructor() {
-    super("Additional wallet authentication was cancelled.");
-    this.name = "StepUpCancelledError";
-  }
-}
-
 /** Routes whose server handlers accept and de-duplicate an Idempotency-Key. */
 export const idempotentRoutes: readonly string[] = [
   "/trade/copy",
@@ -208,6 +189,25 @@ export class ApiError extends Error {
     this.errorCode = errorCode;
     this.serverMessage = payloadMessage;
     this.headers = headersArg;
+  }
+}
+
+export class StepUpRequiredError extends ApiError {
+  readonly maxAgeSeconds: number;
+
+  constructor(details: { maxAgeSeconds?: number; reauthenticate?: boolean } = {}) {
+    super({ code: "STEP_UP_REQUIRED", message: messageFor("api.STEP_UP_REQUIRED"), details }, 403);
+    this.name = "StepUpRequiredError";
+    this.maxAgeSeconds = typeof details.maxAgeSeconds === "number" ? details.maxAgeSeconds : lastMaxAgeSeconds;
+  }
+}
+
+export class StepUpCancelledError extends Error {
+  readonly kind = "rejected";
+
+  constructor() {
+    super("Additional wallet authentication was cancelled.");
+    this.name = "StepUpCancelledError";
   }
 }
 

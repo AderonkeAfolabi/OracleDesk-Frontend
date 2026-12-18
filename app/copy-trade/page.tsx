@@ -302,7 +302,7 @@ function CopyTradeContent() {
       return;
     }
     if (isWrongNetwork) {
-      setStatusMessage(t("trade.common.switchNetwork", { network: NETWORK_LABEL }));
+      setStatusMessage(t("trade.copy.switchNetwork", { network: NETWORK_LABEL }));
       return;
     }
     if (!trace || !side) {

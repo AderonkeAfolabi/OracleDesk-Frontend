@@ -21,8 +21,9 @@ import {
 import { useLedgerNow } from "@/lib/stellar/ledger-clock";
 import { settleValue } from "@/lib/stellar/generated/fpmm";
 import { formatUsdcDisplay } from "@/lib/format/money";
-import { supportsExpiryAndFallback, type ExpiryEffect } from "@/lib/stellar/resolution-deadline";
+import type { ExpiryEffect } from "@/lib/stellar/resolution-deadline";
 import { userMessage } from "@/lib/errors/display";
+import { useContractCapabilities } from "@/lib/stellar/contract-check";
 import { Term } from "@/components/ui/term";
 
 function formatCountdown(targetSec: bigint, nowSec: number | null, uncertaintySec: number): string {
@@ -49,6 +50,7 @@ export function ResolutionDeadlineCard({
 }: {
   onChainMarketId: bigint | string | null | undefined;
 }) {
+  const capabilities = useContractCapabilities();
   const { address } = useWalletAddress();
   const { isWatching } = useViewedAddress();
   const ledger = useLedgerNow();
@@ -73,7 +75,7 @@ export function ResolutionDeadlineCard({
   const activePreview = activeMode === "expire" ? expirePreview.data : activeMode === "fallback" ? fallbackPreview.data : undefined;
 
   const holderPayout = useMemo(() => {
-    const pos = position.data?.value;
+    const pos = position.data;
     if (!pos || !activePreview?.ok) return null;
     if (activePreview.effect.kind === "void") {
       return settleValue("void", pos.yes, pos.no);
@@ -84,7 +86,7 @@ export function ResolutionDeadlineCard({
     return null;
   }, [position.data, activePreview]);
 
-  if (!onChainMarketId || !supportsExpiryAndFallback()) return null;
+  if (!onChainMarketId || capabilities.state !== "ready" || !capabilities.has("resolver.liveness")) return null;
   if (!view || view.phase === "terminal" || view.phase === "open") return null;
 
   const canWrite = Boolean(address) && !isWatching;
