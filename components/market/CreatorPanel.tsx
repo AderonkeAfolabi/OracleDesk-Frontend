@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useWalletAddress, useWalletNetwork } from "@/lib/contexts/WalletContext";
-import { useClaimLpFees, useClaimPoolRemainder, useTransferLp, type OnChainMarketView } from "@/lib/hooks/useStellar";
+import { useClaimLpFees, useClaimPoolRemainder, useLpFees, useTransferLp, type OnChainMarketView } from "@/lib/hooks/useStellar";
 import { isWalletCreator, lpView, validateLpRecipient, type LpSeed } from "@/lib/stellar/lp";
 import { marketCoreSupports } from "@/lib/stellar/capabilities";
 import { formatUsdc, bpsToPercent } from "@/lib/stellar/units";
@@ -18,7 +18,8 @@ export function CreatorPanel({ view, seed }: { view: OnChainMarketView; seed?: L
   const [newLp, setNewLp] = useState("");
   const [transferProblem, setTransferProblem] = useState<string | null>(null);
   if (!isWalletCreator(view.market, address) || isWrongNetwork || rpcNetwork?.status === "mismatch") return null;
-  const lp = lpView(view.market, seed);
+  const fees = useLpFees(view.id);
+  const lp = lpView(view.market, seed, fees.data ?? undefined);
   const lpActions = marketCoreSupports("claim_lp_fees") && marketCoreSupports("transfer_lp");
   const claimed = lp.claimed || claim.isSuccess;
   const code = claim.error instanceof UserFacingError ? claim.error.described.code : undefined;

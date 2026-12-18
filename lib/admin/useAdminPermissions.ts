@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiClient } from "@/lib/api/client";
+import { ApiError, apiClient, isAuthError } from "@/lib/api/client";
 import { userKeys } from "@/lib/query/keys";
 import { useUserScope } from "@/lib/query/scope";
 import { useWallet } from "@/lib/contexts/WalletContext";
@@ -15,6 +15,18 @@ import {
   getDevelopmentFallbackPermissions,
 } from "./permissions-types";
 
+/** Narrow states so admin surfaces can distinguish "not an admin" from a 403 or 5xx (#490). */
+export type AdminAccessStatus =
+  | "loading"
+  | "ineligible"
+  | "not-admin"
+  | "granted"
+  | "fallback"
+  | "step-up-required"
+  | "forbidden"
+  | "rate-limited"
+  | "unavailable";
+
 export interface AdminPermissionsState {
   role: string | null;
   permissions: Set<AdminPermission>;
@@ -25,6 +37,35 @@ export interface AdminPermissionsState {
   refetch: () => Promise<void>;
   isDevelopmentFallback: boolean;
   isEligibleAdminIdentity: boolean;
+  /** Fine-grained status for the gate component to branch on (#490). */
+  status: AdminAccessStatus;
+  /** Epoch ms after which `rate-limited` becomes eligible for retry. */
+  retryAt?: number;
+  /** Server-supplied request id for support/log correlation. */
+  reference?: string;
+  /** `step-up-required`: how recent an auth the backend wants. */
+  stepUp?: { maxAgeSeconds?: number };
+}
+
+function statusFromError(
+  err: unknown,
+): { status: AdminAccessStatus; retryAt?: number; reference?: string; stepUp?: { maxAgeSeconds?: number } } {
+  if (isAuthError(err)) return { status: "loading" };
+  if (!(err instanceof ApiError)) return { status: "unavailable" };
+  const details = (err.details ?? {}) as { reauthenticate?: boolean; maxAgeSeconds?: number };
+  const reference = (err as unknown as { requestId?: string }).requestId;
+  if (err.status === 403 && (err.code === "STEP_UP_REQUIRED" || details.reauthenticate)) {
+    return { status: "step-up-required", reference, stepUp: { maxAgeSeconds: details.maxAgeSeconds } };
+  }
+  if (err.status === 403) return { status: "forbidden", reference };
+  if (err.status === 429) {
+    return {
+      status: "rate-limited",
+      reference,
+      retryAt: Date.now() + (err.retryAfterSeconds ?? 30) * 1000,
+    };
+  }
+  return { status: "unavailable", reference };
 }
 
 export function useAdminPermissions(): AdminPermissionsState {
@@ -123,7 +164,29 @@ export function useAdminPermissions(): AdminPermissionsState {
   const isError = Boolean(rolesQuery.error || adminsQuery.error);
   const error = (rolesQuery.error as Error) || (adminsQuery.error as Error) || null;
 
+  const access = useMemo<Pick<AdminPermissionsState, "status" | "retryAt" | "reference" | "stepUp">>(() => {
+    if (!isEligible) return { status: "ineligible" };
+    if (resolved.isDevelopmentFallback) return { status: "fallback" };
+    if (!scope.wallet) return { status: "loading" };
+    if (rolesQuery.isLoading || adminsQuery.isLoading) return { status: "loading" };
+    // A failed admins query must never collapse to "not-admin" — surface the error class instead (#490).
+    if (adminsQuery.error) return statusFromError(adminsQuery.error);
+    if (rolesQuery.error) return statusFromError(rolesQuery.error);
+    if (!resolved.role) return { status: "not-admin" };
+    return { status: "granted" };
+  }, [
+    isEligible,
+    resolved.isDevelopmentFallback,
+    resolved.role,
+    scope.wallet,
+    rolesQuery.isLoading,
+    rolesQuery.error,
+    adminsQuery.isLoading,
+    adminsQuery.error,
+  ]);
+
   const can = (permission: AdminPermission): boolean => {
+    if (access.status !== "granted" && access.status !== "fallback") return false;
     return resolved.permissions.has(permission);
   };
 
@@ -137,5 +200,6 @@ export function useAdminPermissions(): AdminPermissionsState {
     refetch,
     isDevelopmentFallback: resolved.isDevelopmentFallback,
     isEligibleAdminIdentity: isEligible,
+    ...access,
   };
 }
