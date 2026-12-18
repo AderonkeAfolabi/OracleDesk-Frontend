@@ -21,6 +21,7 @@ import { NetworkMismatchError } from "@/lib/stellar/network-check";
 import { sha256Hex } from "@/lib/stellar/trace";
 import { withOperation, type TraceCtx } from "@/lib/observability/tracing";
 import { AuthChallengeSchema } from "./schemas";
+import { decodeJWT } from "./jwt-manager";
 import { solvePow } from "@/lib/auth/pow-runner";
 import { baseAccountOf } from "@/lib/auth/pow";
 import { UserFacingError } from "@/lib/stellar/errors";
@@ -421,4 +422,14 @@ export async function stepUpWithWallet(
     );
     if (!replaced) throw new Error("Your session changed while confirming your identity. Try again.");
   }
+}
+
+/** True when the in-memory bearer token is past its JWT `exp` (or missing). Cookie sessions return false. */
+export function isStoredTokenExpired(): boolean {
+  if (SESSION_MODE === "cookie") return false;
+  const token = getStoredToken();
+  if (!token) return true;
+  const payload = decodeJWT(token);
+  if (!payload || typeof payload.exp !== "number") return true;
+  return payload.exp * 1000 <= Date.now();
 }

@@ -2,56 +2,18 @@
 import Image from "next/image";
 import { Icon, type IconName } from "@/components/ui/icon";
 
-import React, { useState, useEffect, useRef } from "react";
+import React from "react";
 import Link from "next/link";
 
 const TerminalStream = () => {
-  const [logs, setLogs] = useState([
-    { time: "09:12:44", text: "ORDER FILL: $4.2K YES (FED_R)", color: "text-secondary" },
-    { time: "09:12:31", text: "PRICE_TICK: 0.64 -> 0.65", color: "text-primary" },
-    { time: "09:12:15", text: "LIQUIDITY REMOVED: -10.5K", color: "text-destructive" },
-    { time: "09:11:58", text: "NEW_POSITION: 500 USDC YES", color: "text-secondary" },
-    { time: "09:11:42", text: "SYSTEM: CALIBRATING FEED...", color: "text-on-surface-variant" },
-  ]);
-
-  const logEntries = [
-    "TRANSACTION_MINED: hash_7x22...",
-    "LIQUIDITY_ADDED: +$50.0K POOL_A",
-    "ORACLE_UPDATE: AGGREGATING FEED...",
-    "SKEW_DETECTED: VOL_IMPACT 0.15%",
-    "GAS_PRICE: 12 GWEI",
-    "USER_VOTE: 100 YES (US_ELEC)"
-  ];
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-      const randomEntry = logEntries[Math.floor(Math.random() * logEntries.length)];
-      const colors = ["text-secondary", "text-primary", "text-destructive", "text-on-surface-variant"];
-      const randomColor = colors[Math.floor(Math.random() * colors.length)];
-      
-      setLogs(prev => [
-        { time, text: randomEntry, color: randomColor },
-        ...prev.slice(0, 4)
-      ]);
-    }, 3000 + Math.random() * 2000);
-
-    return () => clearInterval(interval);
-  }, []);
-
   return (
     <div className="bg-surface-container-high border border-outline-variant rounded-lg p-4 h-full font-data-mono text-[10px] space-y-2 overflow-hidden shadow-inner">
       <div className="flex items-center gap-2 mb-3 border-b border-outline-variant pb-2">
-        <div className="w-2 h-2 rounded-full bg-secondary animate-pulse"></div>
-        <span className="font-bold tracking-widest text-on-surface-variant">REAL-TIME DATA STREAM</span>
+        <div className="w-2 h-2 rounded-full bg-surface-variant"></div>
+        <span className="font-bold tracking-widest text-on-surface-variant">DATA STREAM</span>
       </div>
-      <div className="space-y-2">
-        {logs.map((log, i) => (
-          <div key={i} className="flex gap-3 animate-in fade-in slide-in-from-left duration-500">
-            <span className="text-on-surface-variant opacity-50">[{log.time}]</span>
-            <span className={log.color}>{log.text}</span>
-          </div>
-        ))}
+      <div className="space-y-2 text-on-surface-variant opacity-70">
+        No live events yet
       </div>
     </div>
   );

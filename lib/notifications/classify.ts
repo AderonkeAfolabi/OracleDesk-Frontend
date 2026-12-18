@@ -38,8 +38,9 @@ export function classifyTracked(tx: TrackedTx, owner: string): InboxItem | null 
   if (tx.holder !== owner || tx.networkPassphrase !== NETWORK_PASSPHRASE || !isHash(tx.hash)) return null;
   if (tx.state !== "pending" && tx.state !== "failed" && tx.state !== "expired") return null;
   const kind = tx.state === "pending" ? "tx-pending" : "tx-failed";
+  const reason = tx.state === "expired" ? "expired" : tx.state === "failed" ? "error" : "pending";
   return { ...base(owner, kind, tx.hash, tx.submittedAt), txHash: tx.hash, marketId: tx.marketId, ledger: tx.ledger,
-    data: { action: tx.kind, message: tx.error?.message ?? (tx.state === "expired" ? "Transaction expired" : "Awaiting confirmation") } };
+    data: { action: tx.kind, reason, ...(tx.error?.code ? { errorCode: String(tx.error.code) } : {}) } };
 }
 
 /**

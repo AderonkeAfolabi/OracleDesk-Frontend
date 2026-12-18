@@ -13,6 +13,7 @@ import {
   type Locale,
   type Translator,
 } from "./index";
+import { postLocaleToServiceWorker } from "@/lib/pwa/sw-locale";
 
 interface I18nValue {
   locale: Locale;
@@ -64,11 +65,13 @@ export function I18nProvider({ locale: forced, children }: { locale?: Locale; ch
     const target = forced ?? detectClientLocale();
     if (target === DEFAULT_LOCALE) {
       setCurrentLocale(DEFAULT_LOCALE);
+      postLocaleToServiceWorker(DEFAULT_LOCALE);
       return;
     }
     void loadMessages(target).then(() => {
       if (cancelled) return;
       setCurrentLocale(target);
+      postLocaleToServiceWorker(target);
       setLocale(target);
       setReady(true);
     });

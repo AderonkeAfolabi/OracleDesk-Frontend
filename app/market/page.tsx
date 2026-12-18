@@ -1,7 +1,7 @@
 "use client";
 import { Icon } from "@/components/ui/icon";
 
-import React, { Suspense, useState, useEffect, useRef } from "react";
+import React, { Suspense, useState } from "react";
 import { motion } from "framer-motion";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -325,56 +325,6 @@ const OracleInsights = () => {
   );
 };
 
-const TerminalLogs = () => {
-  const [logs, setLogs] = useState([
-    { text: "[14:22:01] INBOUND: Transaction 0x72...9a41 validated", color: "text-secondary-fixed-dim" },
-    { text: "[14:22:04] ANALYSIS: Correlation coefficient updated (0.84)", color: "text-on-primary-container" },
-    { text: "[14:22:09] LIQUIDITY: Depth rebalance on NO contracts", color: "text-tertiary-fixed-dim" },
-    { text: "[14:22:15] MONITOR: Polling 12 external oracle sources...", color: "" },
-    { text: "[14:22:18] SIGNAL: Sentiment outlier detected in Bloomberg Terminal stream", color: "text-secondary-fixed-dim" },
-    { text: "[14:22:25] EXEC: OracleDesk automated market maker recalibrating spreads", color: "" },
-    { text: "[14:22:31] DATA: FedWatch tool update ingested (25bps delta)", color: "text-on-primary-container" },
-  ]);
-  
-  const terminalRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const time = new Date().toLocaleTimeString('en-GB', { hour12: false });
-      const newLogOptions = [
-        { text: `[${time}] SYNC: Block ${Math.floor(Math.random() * 10000000)} confirmed`, color: "" },
-        { text: `[${time}] WARN: Slippage tolerance threshold (0.5%)`, color: "text-tertiary-fixed-dim" },
-        { text: `[${time}] INFO: Peer 0x${Math.random().toString(16).slice(2, 6)}...ff connected`, color: "" },
-        { text: `[${time}] FEED: Sentiment score delta +0.02`, color: "text-on-primary-container" }
-      ];
-      setLogs(prev => [...prev.slice(-15), newLogOptions[Math.floor(Math.random() * newLogOptions.length)]]);
-    }, 4000);
-
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    if (terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs]);
-
-  return (
-    <div 
-      ref={terminalRef}
-      className="bg-on-background text-primary-fixed-dim p-4 rounded border border-outline font-data-mono text-[11px] h-48 overflow-y-auto custom-scrollbar terminal-glow scroll-smooth"
-    >
-      <div className="flex items-center justify-between mb-2 opacity-50 sticky top-0 bg-on-background py-1">
-        <span>SYSTEM LOG v4.2.1</span>
-        <span className="flex items-center gap-1"><span className="w-2 h-2 bg-secondary rounded-full animate-pulse"></span> LIVE</span>
-      </div>
-      {logs.map((log, i) => (
-        <p key={i} className={`mb-1 ${log.color} opacity-80`}>{log.text}</p>
-      ))}
-    </div>
-  );
-};
-
 export default function MarketDetail() {
   return (
     <div className="min-h-screen bg-surface">
@@ -404,7 +354,6 @@ export default function MarketDetail() {
           <div className="col-span-12 lg:col-span-4 space-y-gutter">
             <TradeExecution />
             <OracleInsights />
-            <TerminalLogs />
           </div>
         </div>
       </main>

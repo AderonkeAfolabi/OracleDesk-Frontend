@@ -21,6 +21,8 @@ export const ADMIN_PERMISSIONS = [
   "refund.review",
   "refund.execute",
   "refund.cancel",
+  "chain.outbox.read",
+  "chain.outbox.operate",
 ] as const;
 
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[number];

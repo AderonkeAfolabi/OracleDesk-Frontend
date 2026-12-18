@@ -39,6 +39,10 @@ export const CAPABILITIES = {
     fns: ["publish_chained_trace", "get_trace_link", "agent_chain_head"],
   },
   "registry.flags": { contract: "reasoningRegistry", fns: ["trace_flags", "get_trace_flag"] },
+  "registry.signatures": {
+    contract: "reasoningRegistry",
+    fns: ["signature_verdict", "key_affected_from", "key_traces", "key_trace_count"],
+  },
   "resolver.disputes": {
     contract: "resolver",
     fns: ["dispute", "settle_dispute", "expire_dispute", "claim_dispute_bond"],
