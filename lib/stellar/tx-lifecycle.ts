@@ -329,4 +329,111 @@ export class TxLifecycle<T> {
       message: "Transaction monitoring was aborted.",
     });
   }
+
+  /**
+   * Submit a pre-signed transaction envelope (e.g. multisig) and poll using
+   * ledger-bounded `timeBounds.maxTime` expiry rather than a fixed wall clock.
+   */
+  async submitSigned(
+    signed: import("@stellar/stellar-sdk").Transaction,
+    parse: (returnValue?: xdr.ScVal) => T = () => undefined as unknown as T,
+    onHash?: (hash: string) => void,
+  ): Promise<{ value: T; txHash: string; ledger: number }> {
+    const hash = signed.hash().toString("hex").toLowerCase();
+    this.onHash?.(hash);
+    onHash?.(hash);
+    this.setPhase({ name: "submitting", hash });
+
+    let sendRes: rpc.Api.SendTransactionResponse;
+    try {
+      sendRes = await this.getServer().sendTransaction(signed);
+    } catch (err) {
+      const described: TxDescribedError = {
+        ...describeError(err, this.contract),
+        submission: "rejected-by-network",
+      };
+      this.setPhase({ name: "failed", hash, error: described });
+      throw new UserFacingError(described, err);
+    }
+
+    if (sendRes.status === "TRY_AGAIN_LATER") {
+      const error: TxDescribedError = {
+        kind: "submission",
+        submission: "try-again-later",
+        message: "The network is busy. Please try again in a moment.",
+      };
+      this.setPhase({ name: "failed", hash, error });
+      throw new UserFacingError(error, sendRes);
+    }
+
+    if (sendRes.status === "ERROR") {
+      const error = describeSubmission(sendRes, this.contract);
+      this.setPhase({ name: "failed", hash, error });
+      throw new UserFacingError(error, sendRes);
+    }
+
+    const sentAt = Date.now();
+    let attempts = 0;
+    this.setPhase({ name: "pending", hash, sentAt, attempts });
+    let delayMs = this.pollIntervalMs;
+
+    while (!this.aborted) {
+      await new Promise((resolve) => {
+        this.timer = setTimeout(resolve, delayMs);
+      });
+      if (this.aborted) break;
+      attempts++;
+      delayMs = Math.min(Math.floor(delayMs * 1.5), 5000);
+
+      let getRes: rpc.Api.GetTransactionResponse;
+      try {
+        getRes = await this.getServer().getTransaction(hash);
+      } catch {
+        continue;
+      }
+
+      if (getRes.status === "SUCCESS") {
+        const value = parse(getRes.returnValue);
+        this.setPhase({
+          name: "confirmed",
+          hash,
+          ledger: getRes.ledger ?? getRes.latestLedger,
+          returnValue: getRes.returnValue,
+        });
+        return { value, txHash: hash, ledger: getRes.ledger };
+      }
+
+      if (getRes.status === "FAILED") {
+        const fullErrText = `${getRes.resultXdr ? String(getRes.resultXdr) : ""} ${getRes.resultMetaXdr ? String(getRes.resultMetaXdr) : ""}`;
+        const described = describeError(fullErrText || "Transaction failed on chain", this.contract);
+        const error: TxDescribedError = { ...described, submission: "failed-on-chain" };
+        this.setPhase({ name: "failed", hash, error });
+        throw new UserFacingError(error, getRes);
+      }
+
+      if (getRes.status === "NOT_FOUND") {
+        this.setPhase({ name: "pending", hash, sentAt, attempts });
+        const maxTimeRaw = signed.timeBounds?.maxTime;
+        const maxTime = maxTimeRaw ? BigInt(maxTimeRaw) : 0n;
+        if (
+          maxTime > 0n &&
+          getRes.latestLedgerCloseTime !== undefined &&
+          BigInt(getRes.latestLedgerCloseTime) > maxTime
+        ) {
+          const error: TxDescribedError = {
+            kind: "expired",
+            submission: "not-found-after-timeout",
+            message: "Transaction expired before reaching a ledger.",
+          };
+          this.setPhase({ name: "expired", hash, lastLedgerSeen: getRes.latestLedger });
+          throw new UserFacingError(error, getRes);
+        }
+      }
+    }
+
+    throw new UserFacingError({
+      kind: "unknown",
+      message: "Transaction monitoring was aborted.",
+    });
+  }
 }

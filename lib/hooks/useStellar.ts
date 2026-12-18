@@ -2456,55 +2456,27 @@ export function useSubmitMultisig() {
       if (session.closeTime !== undefined && latestClose > 0 && latestClose >= session.closeTime) {
         throw new UserFacingError({ kind: "contract", code: "MarketClosed", message: "This market has closed. Trading has stopped." });
       }
-      let sendRes: import("@stellar/stellar-sdk").rpc.Api.SendTransactionResponse;
-      try {
-        assertNetworkCurrent?.(networkEpoch);
-        sendRes = await server.sendTransaction(tx);
-      } catch (err) {
-        throw new UserFacingError(describeError(err), err);
-      }
-      if (sendRes.status === "ERROR") {
-        throw new UserFacingError(describeSubmission(sendRes), sendRes);
-      }
-      if (sendRes.status === "TRY_AGAIN_LATER") {
-        throw new UserFacingError(describeSubmission(sendRes), sendRes);
-      }
-      const txHash = sendRes.hash;
-      tracker.track({
-        hash: txHash,
-        kind: session.kind === "transfer" ? "usdc-transfer" : session.kind,
-        holder: session.sourceAccount,
-        marketId: session.args?.market_id,
-        amounts: session.args ?? {},
-        networkPassphrase: NETWORK_PASSPHRASE,
+      assertNetworkCurrent?.(networkEpoch);
+      const lifecycle = new TxLifecycle({
+        server: () => server,
+        contract: "marketCore",
+        onHash: (txHash) => {
+          tracker.track({
+            hash: txHash,
+            kind: session.kind === "transfer" ? "usdc-transfer" : session.kind,
+            holder: session.sourceAccount,
+            marketId: session.args?.market_id,
+            amounts: session.args ?? {},
+            networkPassphrase: NETWORK_PASSPHRASE,
+            maxTime: session.maxTime,
+          });
+        },
       });
-      const deadline = Date.now() + 60_000;
-      let delay = 1000;
-      for (;;) {
-        if (Date.now() > deadline) {
-          throw new UserFacingError({ kind: "expired", message: "Transaction expired without confirmation." });
-        }
-        await new Promise((r) => setTimeout(r, delay));
-        delay = Math.min(delay * 1.5, 5000);
-        let got: import("@stellar/stellar-sdk").rpc.Api.GetTransactionResponse;
-        try {
-          got = await server.getTransaction(txHash);
-        } catch {
-          continue;
-        }
-        if (got.status === "SUCCESS") {
-          for (const key of tradeInvalidationKeys(session.args?.market_id ?? "", session.sourceAccount)) {
-            void queryClient.invalidateQueries({ queryKey: key });
-          }
-          return { txHash, ledger: got.ledger };
-        }
-        if (got.status === "FAILED") {
-          const described = describeError(`${got.resultXdr ?? ""} Transaction failed on chain`);
-          const failed: import("@/lib/stellar/errors").TxDescribedError = { ...described, submission: "failed-on-chain" };
-          throw new UserFacingError(failed, got);
-        }
-        // NOT_FOUND: keep polling until the wall-clock deadline.
+      const { txHash, ledger } = await lifecycle.submitSigned(tx);
+      for (const key of tradeInvalidationKeys(session.args?.market_id ?? "", session.sourceAccount)) {
+        void queryClient.invalidateQueries({ queryKey: key });
       }
+      return { txHash, ledger };
     },
   });
 }
