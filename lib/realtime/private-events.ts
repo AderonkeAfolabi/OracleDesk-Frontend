@@ -46,11 +46,13 @@ export interface PrivateHintDeps {
   checkTx?: ReconcileDeps["check"];
   confirmCopy?: ReconcileDeps["confirm"];
   onPassExpiring?: (event: Extract<PrivateRealtimeEvent, { type: "PASS_EXPIRING" }>) => void;
+  onPerTraceConfirmed?: (event: PaymentConfirmedEvent) => void;
 }
 
 export type HintRouteOutcome =
   | { status: "ignored"; reason: string }
   | { status: "triggered"; kind: "payment"; result: VerifyResult }
+  | { status: "triggered"; kind: "payment-per-trace"; subscriptionId: string }
   | { status: "triggered"; kind: "copy-trade"; claimed: boolean }
   | { status: "triggered"; kind: "pass-expiring" };
 
@@ -97,6 +99,15 @@ async function handlePaymentConfirmedHint(
   wallet: string,
   deps: PrivateHintDeps,
 ): Promise<HintRouteOutcome> {
+  if (payload.type === "PER_TRACE") {
+    try {
+      deps.ticket.assertCurrent();
+    } catch {
+      return { status: "ignored", reason: "stale-scope" };
+    }
+    deps.onPerTraceConfirmed?.(payload);
+    return { status: "triggered", kind: "payment-per-trace", subscriptionId: payload.subscriptionId };
+  }
   const network = deps.networkPassphrase ?? NETWORK_PASSPHRASE;
   const normalizedHash = payload.txHash.toLowerCase();
   const pending = listPending(wallet, network).find((p) => p.txHash.toLowerCase() === normalizedHash);
@@ -105,6 +116,9 @@ async function handlePaymentConfirmedHint(
   }
   if (pending.state === "verified" || pending.state === "failed-terminal") {
     return { status: "ignored", reason: "already-terminal" };
+  }
+  if (pending.amountRaw !== payload.amountRaw) {
+    return { status: "ignored", reason: "amount-mismatch" };
   }
 
   try {
