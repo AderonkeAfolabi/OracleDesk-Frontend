@@ -1,8 +1,9 @@
 "use client";
 
-import { createContext, useContext, useEffect, useEffectEvent, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react";
 import { MotionConfig } from "framer-motion";
 import { io, type Socket } from "socket.io-client";
+import { useQueryClient } from "@tanstack/react-query";
 import { API_URL, SESSION_MODE, getStoredToken, notifyAuthInvalid } from "@/lib/api/client";
 import { isStoredTokenExpired } from "@/lib/api/auth";
 import { useUserScope, useUserScopeStore } from "@/lib/query/scope";
@@ -22,6 +23,8 @@ import { marketRoomRegistry } from "./market-rooms";
 import { routePrivateRealtimeEvent, type ScopeTicket } from "./private-events";
 import { parseReasoningPublished, parseTradeExecuted } from "@/lib/validation/events";
 import { REALTIME_CHANNEL, REALTIME_LEADER_LOCK, runWhileLeader, type RelayMessage } from "./leader";
+import { realtimeTelemetry, recordAccepted, recordDropped } from "./telemetry";
+import { patchMarketListPrices } from "./market-list-sync";
 
 const RELAY_EVENTS = ["TRADE_EXECUTED", "REASONING_PUBLISHED"] as const;
 type RelayEventName = (typeof RELAY_EVENTS)[number];
@@ -61,6 +64,8 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
   const [privateListeners] = useState(() => new Set<PrivateListener>());
   const [status, setStatus] = useState<SocketStatus>("unknown");
   const [passExpiring, setPassExpiring] = useState<PassExpiringEvent | null>(null);
+  const [socketAuthenticated, setSocketAuthenticated] = useState(false);
+  const queryClient = useQueryClient();
 
   const scope = useUserScope();
   const scopeStore = useUserScopeStore();
@@ -70,10 +75,30 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
     setPassExpiring(null);
   }, [scope.wallet, scope.sessionId]);
 
+  // Reset counters when wallet/session scope changes (not on reconnect).
+  useEffect(() => {
+    realtimeTelemetry.resetForScope();
+    setSocketAuthenticated(false);
+  }, [scope.wallet, scope.sessionId]);
+
+  const moveTo = (next: SocketStatus, reason?: string) => {
+    setStatus((prev) => {
+      if (prev === next) return prev;
+      realtimeTelemetry.transition({ from: prev, to: next, at: Date.now(), reason });
+      return next;
+    });
+  };
+  const moveToRef = useEffectEvent(moveTo);
+
   useEffect(() => {
     // One scheduler for both public event kinds: mixed bursts commit once per frame.
     const batcher = createBatcher<RealtimeEvent>();
     const stop = batcher.subscribe((batch) => {
+      if (batch.overflow > 0) {
+        realtimeTelemetry.record((c) => {
+          c.batchOverflow += batch.overflow;
+        });
+      }
       for (const listener of listeners) listener(batch);
     });
     const visibility = () => batcher.setPaused(document.hidden);
@@ -139,7 +164,13 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
       };
 
       const onConnect = () => {
-        if (activeSocket === socket && !disposed) setStatus("connected");
+        if (activeSocket === socket && !disposed) {
+          moveToRef("connected");
+          setSocketAuthenticated(connectionAuthenticated);
+          realtimeTelemetry.record((c) => {
+            c.connects += 1;
+          });
+        }
         if (activeSocket !== socket || disposed) return;
         const joined = (socket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets ?? new Set<string>();
         (socket as Socket & { __joinedMarkets?: Set<string> }).__joinedMarkets = joined;
@@ -148,25 +179,45 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
           joined.add(id);
         }
       };
-      const onDisconnect = () => {
-        if (activeSocket === socket && !disposed) setStatus("reconnecting");
+      const onDisconnect = (_reason: string) => {
+        if (activeSocket === socket && !disposed) {
+          moveToRef("reconnecting");
+          realtimeTelemetry.record((c) => {
+            const reason = _reason || "unknown";
+            c.disconnects[reason] = (c.disconnects[reason] ?? 0) + 1;
+          });
+        }
       };
       const onReconnectAttempt = () => {
-        if (activeSocket === socket && !disposed) setStatus("reconnecting");
+        if (activeSocket === socket && !disposed) {
+          moveToRef("reconnecting");
+          realtimeTelemetry.record((c) => {
+            c.reconnectAttempts += 1;
+          });
+        }
       };
       const onConnectError = (err: unknown) => {
         if (activeSocket !== socket || disposed) return;
         const code = extractConnectErrorCode(err);
+        realtimeTelemetry.record((c) => {
+          const key = code ?? "network";
+          c.connectErrors[key] = (c.connectErrors[key] ?? 0) + 1;
+        });
         if (wantAuth && code && AUTH_REJECT_CODES.has(code)) {
           // Backend rejected the token on handshake: flag stale session through
           // existing onAuthInvalid path and fall back to an anonymous connection
           // so public events continue without reconnect-looping on a dead token.
           connectionAuthenticated = false;
+          setSocketAuthenticated(false);
+          realtimeTelemetry.record((c) => {
+            c.authRejects += 1;
+            c.anonymousFallbacks += 1;
+          });
           notifyAuthInvalid(connSessionId, connToken);
           connectSocket(false);
           return;
         }
-        setStatus("offline");
+        moveToRef("offline");
       };
 
       socket.on("connect", onConnect);
@@ -178,22 +229,59 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
       socket.on("TRADE_EXECUTED", (payload: unknown) => {
         if (activeSocket !== socket || disposed) return;
         const event = parseTradeExecuted(payload);
-        if (event) batcher.push({ type: "TRADE_EXECUTED", payload: event, receivedAt: Date.now() });
-        else console.debug("[realtime] dropped invalid TRADE_EXECUTED payload");
+        if (event) {
+          recordAccepted("TRADE_EXECUTED");
+          batcher.push({ type: "TRADE_EXECUTED", payload: event, receivedAt: Date.now() });
+          // Patch list prices only when this market has no healthy price stream.
+          if (!marketPriceStore.isStreamHealthy(event.onChainMarketId)) {
+            patchMarketListPrices(queryClient, {
+              onChainMarketId: event.onChainMarketId,
+              priceYesBps: event.priceYesBps,
+              ledger: event.ledger,
+            });
+          }
+        } else {
+          recordDropped("TRADE_EXECUTED");
+          console.debug("[realtime] dropped invalid TRADE_EXECUTED payload");
+        }
       });
       socket.on("REASONING_PUBLISHED", (payload: unknown) => {
         if (activeSocket !== socket || disposed) return;
         const event = parseReasoningPublished(payload);
-        if (event) batcher.push({ type: "REASONING_PUBLISHED", payload: event, receivedAt: Date.now() });
-        else console.debug("[realtime] dropped invalid REASONING_PUBLISHED payload");
+        if (event) {
+          recordAccepted("REASONING_PUBLISHED");
+          batcher.push({ type: "REASONING_PUBLISHED", payload: event, receivedAt: Date.now() });
+        } else {
+          recordDropped("REASONING_PUBLISHED");
+          console.debug("[realtime] dropped invalid REASONING_PUBLISHED payload");
+        }
       });
       socket.on("MARKET_PRICE", (payload: unknown) => {
         if (activeSocket !== socket || disposed) return;
         if (isMarketPricePayload(payload)) {
-          marketPriceStore.applyTick(payload);
+          recordAccepted("MARKET_PRICE");
+          const applied = marketPriceStore.applyTick(payload);
+          if (applied) {
+            patchMarketListPrices(queryClient, {
+              onChainMarketId: payload.onChainMarketId,
+              priceYesBps: payload.priceYesBps,
+              ledger: payload.ledger,
+            });
+          }
         } else {
+          recordDropped("MARKET_PRICE");
           console.debug("[realtime] dropped invalid MARKET_PRICE payload");
         }
+      });
+
+      // Listen-only: count, do not change app behavior.
+      socket.on("RESYNC_REQUIRED", () => {
+        if (activeSocket !== socket || disposed) return;
+        recordAccepted("RESYNC_REQUIRED");
+      });
+      socket.on("CATCHUP_COMPLETE", () => {
+        if (activeSocket !== socket || disposed) return;
+        recordAccepted("CATCHUP_COMPLETE");
       });
 
       // Server-side session expiry: keep socket on public events, stop trusting private events,
@@ -201,6 +289,8 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
       socket.on("SESSION_EXPIRED", () => {
         if (activeSocket !== socket || disposed) return;
         connectionAuthenticated = false;
+        setSocketAuthenticated(false);
+        recordAccepted("SESSION_EXPIRED");
         setPassExpiring(null);
         notifyAuthInvalid(connSessionId, connToken);
       });
@@ -224,27 +314,33 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
       socket.on("COPY_TRADE_CONFIRMED", (payload: unknown) => {
         if (!connectionAuthenticated || !isCurrentConnection()) return;
         if (!isCopyTradeConfirmedEvent(payload)) {
+          recordDropped("COPY_TRADE_CONFIRMED");
           console.warn("[realtime] dropped invalid COPY_TRADE_CONFIRMED payload", redactPayloadForLog(payload));
           return;
         }
+        recordAccepted("COPY_TRADE_CONFIRMED");
         handlePrivate({ type: "COPY_TRADE_CONFIRMED", payload, receivedAt: Date.now() });
       });
 
       socket.on("PAYMENT_CONFIRMED", (payload: unknown) => {
         if (!connectionAuthenticated || !isCurrentConnection()) return;
         if (!isPaymentConfirmedEvent(payload)) {
+          recordDropped("PAYMENT_CONFIRMED");
           console.warn("[realtime] dropped invalid PAYMENT_CONFIRMED payload", redactPayloadForLog(payload));
           return;
         }
+        recordAccepted("PAYMENT_CONFIRMED");
         handlePrivate({ type: "PAYMENT_CONFIRMED", payload, receivedAt: Date.now() });
       });
 
       socket.on("PASS_EXPIRING", (payload: unknown) => {
         if (!connectionAuthenticated || !isCurrentConnection()) return;
         if (!isPassExpiringEvent(payload)) {
+          recordDropped("PASS_EXPIRING");
           console.warn("[realtime] dropped invalid PASS_EXPIRING payload", redactPayloadForLog(payload));
           return;
         }
+        recordAccepted("PASS_EXPIRING");
         handlePrivate({ type: "PASS_EXPIRING", payload, receivedAt: Date.now() });
       });
     };
@@ -282,19 +378,27 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
       marketPriceStore.dispose();
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [listeners, privateListeners, scope, scopeStore, socketFactory]);
+  }, [listeners, privateListeners, scope, scopeStore, socketFactory, queryClient, moveToRef]);
 
   return (
     <Context.Provider value={listeners}>
       <PrivateContext.Provider value={privateListeners}>
         <PassExpiringContext.Provider value={passExpiring}>
           <StatusContext.Provider value={status}>
-            <MotionConfig reducedMotion="user">{children}</MotionConfig>
+            <AuthStateContext.Provider value={socketAuthenticated}>
+              <MotionConfig reducedMotion="user">{children}</MotionConfig>
+            </AuthStateContext.Provider>
           </StatusContext.Provider>
         </PassExpiringContext.Provider>
       </PrivateContext.Provider>
     </Context.Provider>
   );
+}
+
+const AuthStateContext = createContext<boolean>(false);
+
+export function useRealtimeAuthState(): boolean {
+  return useContext(AuthStateContext);
 }
 
 export function useRealtimeStatus(): SocketStatus {

@@ -1,3 +1,7 @@
+import { getAnalyticsConsent } from "./analytics";
+import { vitalsEndpoint } from "./telemetry-endpoints";
+import { NETWORK_LABEL } from "@/lib/stellar/config";
+
 export interface WebVitalMetric {
   id: string;
   name: "CLS" | "FCP" | "FID" | "INP" | "LCP" | "TTFB" | string;
@@ -8,27 +12,37 @@ export interface WebVitalMetric {
 }
 
 export interface SanitizedVitalPayload {
+  schema: 1;
   id: string;
   name: string;
   value: number;
   rating?: string;
   delta?: number;
   path: string;
+  buildId: string;
+  network: string;
   timestamp: number;
 }
 
 /**
- * Remove any query params, hashes, and addresses/tokens from path.
- * Stellar addresses (G...) and 0x hex addresses are replaced with :id.
+ * Remove query params, hashes, and identifiers from a path.
+ * G/C/M StrKeys, 0x addresses, 64-hex hashes and numeric ids after known
+ * dynamic segments are replaced; dynamic routes map to templates.
  */
 export function sanitizePath(rawUrlOrPath: string): string {
   try {
     const url = new URL(rawUrlOrPath, "https://oracledesk.io");
-    const pathname = url.pathname;
+    let pathname = url.pathname;
+    // Dynamic route templates first so ids after them become :id / :n
+    pathname = pathname
+      .replace(/^\/agent\/[^/]+/, "/agent/:address")
+      .replace(/^\/market\/[^/]+/, "/market/:id")
+      .replace(/^\/tx\/[^/]+/, "/tx/:hash");
     const sanitized = pathname
-      .replace(/\/G[0-9A-Z]{55}/g, "/:address")
-      .replace(/\/0x[0-9a-fA-F]{40,64}/g, "/:address")
-      .replace(/\/[0-9a-fA-F]{64}/g, "/:hash");
+      .replace(/\/[GCM][A-Z2-7]{55,68}(?=\/|$)/g, "/:id")
+      .replace(/\/0x[0-9a-fA-F]{40,64}/g, "/:id")
+      .replace(/\/[0-9a-fA-F]{64}(?=\/|$)/g, "/:hash")
+      .replace(/\/\d{1,20}(?=\/|$)/g, "/:n");
     return sanitized;
   } catch {
     return "/";
@@ -44,8 +58,27 @@ export function shouldSample(rate: number = 0.1, prng: () => number = Math.rando
   return prng() < rate;
 }
 
+const SAMPLE_KEY = "oracledesk_vitals_sampled";
+
 /**
- * Dispatch metric to telemetry endpoint via navigator.sendBeacon or fetch keepalive.
+ * Sampling decision is sticky per browser session so a sampled session
+ * reports all metrics and an unsampled session reports none.
+ */
+export function sessionVitalsSampled(rate: number = 0.1, prng: () => number = Math.random): boolean {
+  try {
+    const stored = sessionStorage.getItem(SAMPLE_KEY);
+    if (stored === "1" || stored === "0") return stored === "1";
+    const pick = shouldSample(rate, prng);
+    sessionStorage.setItem(SAMPLE_KEY, pick ? "1" : "0");
+    return pick;
+  } catch {
+    return shouldSample(rate, prng);
+  }
+}
+
+/**
+ * Dispatch metric to the telemetry endpoint via sendBeacon or fetch keepalive.
+ * Sends nothing unless consented, configured, and sampled this session.
  */
 export function sendVitals(
   metric: WebVitalMetric,
@@ -58,28 +91,32 @@ export function sendVitals(
   }
 ): boolean {
   const isDev = opts?.isDev ?? process.env.NODE_ENV === "development";
-  const endpoint = opts?.endpoint ?? process.env.NEXT_PUBLIC_VITALS_URL ?? "/api/v1/telemetry/vitals";
   const pathname = opts?.pathname ?? (typeof window !== "undefined" ? window.location.pathname : "/");
   const sampleRate = opts?.sampleRate ?? 0.1;
 
   if (isDev) {
-    // Log to console in development
     console.debug(`[Web-Vitals] ${metric.name}: ${Math.round(metric.value)}ms (${metric.rating ?? "unrated"})`);
     return true;
   }
 
-  // 10% sampling in production
-  if (!shouldSample(sampleRate, opts?.prng)) {
-    return false;
-  }
+  // Consent is read on every call so withdrawal takes effect immediately.
+  if (!getAnalyticsConsent()) return false;
+
+  const endpoint = opts?.endpoint ?? vitalsEndpoint();
+  if (!endpoint) return false;
+
+  if (!sessionVitalsSampled(sampleRate, opts?.prng)) return false;
 
   const payload: SanitizedVitalPayload = {
+    schema: 1,
     id: metric.id,
     name: metric.name,
     value: metric.value,
     rating: metric.rating,
     delta: metric.delta,
     path: sanitizePath(pathname),
+    buildId: process.env.NEXT_PUBLIC_BUILD_ID ?? "",
+    network: NETWORK_LABEL,
     timestamp: Date.now(),
   };
 
@@ -87,7 +124,8 @@ export function sendVitals(
 
   if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
     try {
-      const blob = new Blob([body], { type: "application/json" });
+      // CORS-safelisted content type; the backend parses the text body as JSON.
+      const blob = new Blob([body], { type: "text/plain;charset=UTF-8" });
       return navigator.sendBeacon(endpoint, blob);
     } catch {
       // Fallback to fetch if sendBeacon throws
@@ -98,8 +136,9 @@ export function sendVitals(
     void fetch(endpoint, {
       method: "POST",
       body,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
       keepalive: true,
+      credentials: "omit",
     }).catch(() => {
       // Discard network errors on telemetry
     });

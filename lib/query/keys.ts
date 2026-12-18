@@ -24,7 +24,11 @@ export const userKeys = {
   reconcileRun: (s: UserScope, id: string) => [...scopeKey(s), "admin", "reconciliation", "runs", id] as const,
 };
 export const publicKeys = {
+  marketsRoot: ["markets"] as const,
   markets: (p: ListMarketsParams) => ["markets", p] as const,
+  marketsInfinite: (p: Omit<ListMarketsParams, "page">) => ["markets", "infinite", p] as const,
   market: (id?: string) => ["market", id] as const,
   platformStats: ["platform-stats"] as const,
+  leaderboard: (p: Record<string, unknown>) => ["leaderboard", p] as const,
+  walletStats: (address: string) => ["wallet-stats", address] as const,
 };
