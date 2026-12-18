@@ -97,6 +97,7 @@ const i18nPlugin = {
         };
       },
     },
+    "no-literal-message": noLiteralMessageRule,
   },
 };
 
@@ -222,9 +223,20 @@ const eslintConfig = defineConfig([
   },
   {
     // Surfaces migrated to the i18n catalog: new English literals fail lint.
-    files: ["components/layout/Navbar.tsx", "components/layout/WalletDropdown.tsx"],
+    files: [
+      "components/layout/Navbar.tsx",
+      "components/layout/WalletDropdown.tsx",
+      "app/copy-trade/page.tsx",
+      "components/market/buy-ticket.tsx",
+      "app/portfolio/page.tsx",
+      "app/markets/page-client.tsx",
+      "app/settings/page.tsx",
+    ],
     plugins: { i18n: i18nPlugin },
-    rules: { "i18n/no-literal-text": "error" },
+    rules: {
+      "i18n/no-literal-text": "error",
+      "i18n/no-literal-message": "error",
+    },
   },
 ]);
 

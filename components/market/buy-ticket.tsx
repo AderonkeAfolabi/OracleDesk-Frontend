@@ -49,6 +49,8 @@ import { formatXlm, maxIn, minOut } from "@/lib/stellar/units";
 import { useFormat } from "@/lib/format/useFormat";
 import { userMessage } from "@/lib/errors/display";
 import { messageFor } from "@/lib/errors/messages";
+import { UserFacingError } from "@/lib/stellar/errors";
+import { useTranslations } from "@/lib/i18n/provider";
 import { useBreaker } from "@/lib/hooks/useBreaker";
 import { breakerLimits, checkBreakers, isCurrentBand, maxBuyWithinBreakers, priceMoveBps } from "@/lib/stellar/breaker";
 import { Term } from "@/components/ui/term";
@@ -70,8 +72,18 @@ export interface BuyTicketProps {
 export type BuyResultState = {
   kind: "pending" | "success" | "error";
   message: string;
+  error?: unknown;
   txHash?: string;
 };
+
+function ticketError(described: {
+  kind: "no-trustline" | "wrong-network" | "expired" | "contract" | "unknown";
+  errorCode: string;
+  message: string;
+  params?: Record<string, string | number>;
+}): UserFacingError {
+  return new UserFacingError(described);
+}
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -112,6 +124,7 @@ function renderTxPhase(phase: TxPhase): string | null {
  * does not affect the trade does not re-render the ticket either.
  */
 export function BuyTicket({ onChainMarketId, side, amountInputRef }: BuyTicketProps) {
+  const t = useTranslations();
   const fmt = useFormat();
   const { address, isConnected } = useWalletAddress();
   const { isWrongNetwork } = useWalletNetwork();
@@ -282,15 +295,37 @@ export function BuyTicket({ onChainMarketId, side, amountInputRef }: BuyTicketPr
       return;
     }
     if (trustlineMissing) {
-      setBuyResult({ kind: "error", message: "Enable your USDC trustline below, then click Buy again." });
+      const err = ticketError({
+        kind: "no-trustline",
+        errorCode: "kind.no-trustline",
+        message: t("trade.common.enableTrustline"),
+      });
+      setBuyResult({ kind: "error", message: userMessage(err), error: err });
       return;
     }
     if (trustlineUnauthorized) {
-      setBuyResult({ kind: "error", message: "The issuer hasn't authorized your USDC trustline." });
+      const err = ticketError({
+        kind: "no-trustline",
+        errorCode: "kind.no-trustline",
+        message: t("trade.common.issuerNotAuthorized"),
+      });
+      setBuyResult({ kind: "error", message: userMessage(err), error: err });
       return;
     }
     if (isWrongNetwork) {
-      setBuyResult({ kind: "error", message: `Switch your wallet to ${NETWORK_LABEL} to place this trade.` });
+      // Shared key with copy-trade (testing: identical network-mismatch message).
+      const err = ticketError({
+        kind: "wrong-network",
+        errorCode: "kind.wrong-network",
+        message: t("trade.common.switchNetwork", { network: NETWORK_LABEL }),
+        params: { network: NETWORK_LABEL },
+      });
+      // Prefer the shared trade.common string over the generic kind.wrong-network copy.
+      setBuyResult({
+        kind: "error",
+        message: t("trade.common.switchNetwork", { network: NETWORK_LABEL }),
+        error: err,
+      });
       return;
     }
     const valid = form.attemptSubmit(() => {
@@ -317,7 +352,12 @@ export function BuyTicket({ onChainMarketId, side, amountInputRef }: BuyTicketPr
       return;
     }
     if (!safeToTrade) {
-      setBuyResult({ kind: "error", message: "This market closes too soon to safely place a trade." });
+      const err = ticketError({
+        kind: "expired",
+        errorCode: "kind.expired",
+        message: t("trade.common.closesTooSoon"),
+      });
+      setBuyResult({ kind: "error", message: t("trade.common.closesTooSoon"), error: err });
       return;
     }
     if (health.rpc.status === "down") {

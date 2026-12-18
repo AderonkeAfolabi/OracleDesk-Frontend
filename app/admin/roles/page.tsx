@@ -14,10 +14,12 @@ import {
   isAdminIdentity,
 } from "@/lib/admin/permissions-types";
 import { apiClient, ApiError } from "@/lib/api/client";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { userKeys } from "@/lib/query/keys";
 import { useUserScope } from "@/lib/query/scope";
 import { useScopedMutation } from "@/lib/query/useScopedMutation";
+import { planGrant, planRevoke, classifyRoleError, roleErrorText, type RolePlan } from "@/lib/admin/role-mutations";
+import { broadcastAdminChange, useAdminSync } from "@/lib/admin/admin-sync";
 
 export default function AdminRolesPage() {
   return (
@@ -33,6 +35,8 @@ export default function AdminRolesPage() {
 function AdminRolesContent() {
   const { address, withSession } = useWallet();
   const scope = useUserScope();
+  useAdminSync();
+  const queryClient = useQueryClient();
   const { can, role: myRole, isLoading: isPermissionsLoading, isDevelopmentFallback, refetch: refreshPermissions } = useAdminPermissions();
 
   const [targetAddress, setTargetAddress] = useState("");
@@ -47,6 +51,8 @@ function AdminRolesContent() {
     roleName?: string;
     isSelfRevoke?: boolean;
     isLastSuperAdmin?: boolean;
+    idempotencyKey: string;
+    plan?: RolePlan;
   } | null>(null);
 
   // GET /admin/roles
@@ -74,25 +80,27 @@ function AdminRolesContent() {
 
   // Scoped mutation for Grant
   const grantMutation = useScopedMutation(
-    ({ walletAddress, roleName }: { walletAddress: string; roleName: string }, options) =>
-      apiClient.post("/admin/admins/grant", { walletAddress, roleName }, undefined, options),
+    ({ walletAddress, roleName, idempotencyKey }: { walletAddress: string; roleName: string; idempotencyKey: string }, options) =>
+      apiClient.post("/admin/admins/grant", { walletAddress, roleName }, { "Idempotency-Key": idempotencyKey }, options),
     async () => {
       await Promise.all([rolesQuery.refetch(), adminsQuery.refetch(), refreshPermissions()]);
+      broadcastAdminChange(scope);
     },
   );
 
   // Scoped mutation for Revoke
   const revokeMutation = useScopedMutation(
-    ({ walletAddress }: { walletAddress: string }, options) =>
-      apiClient.post("/admin/admins/revoke", { walletAddress }, undefined, options),
+    ({ walletAddress, idempotencyKey }: { walletAddress: string; idempotencyKey: string }, options) =>
+      apiClient.post("/admin/admins/revoke", { walletAddress }, { "Idempotency-Key": idempotencyKey }, options),
     async () => {
       await Promise.all([rolesQuery.refetch(), adminsQuery.refetch(), refreshPermissions()]);
+      broadcastAdminChange(scope);
     },
   );
 
   const selectedRoleObj = roles.find((r) => r.name === targetRole);
 
-  const handleInitiateGrant = (e: React.FormEvent) => {
+  const handleInitiateGrant = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionError(null);
     setSuccessMessage(null);
@@ -103,20 +111,49 @@ function AdminRolesContent() {
       return;
     }
 
+    // Fresh list (staleTime: 0) so the plan is not built from a 60s-old cache.
+    const fresh = await queryClient.fetchQuery({
+      queryKey: userKeys.adminAdmins(scope),
+      queryFn: async () => {
+        const res = await apiClient.get<BackendAdminAssignment[]>("/admin/admins", undefined, { expectScope: scope });
+        return res.data;
+      },
+      staleTime: 0,
+    });
+    const plan = planGrant(trimmed, targetRole, address ?? null, fresh);
+    if (plan.kind === "noop") {
+      setSuccessMessage(`${trimmed} already has role ${targetRole}.`);
+      return;
+    }
+    if (plan.blocked) {
+      setActionError("Cannot replace the last super_admin. Promote another super_admin first.");
+      return;
+    }
+
     setPendingAction({
       type: "grant",
       walletAddress: trimmed,
       roleName: targetRole,
+      idempotencyKey: crypto.randomUUID(),
+      plan,
     });
   };
 
-  const handleInitiateRevoke = (adminToRevoke: BackendAdminAssignment) => {
+  const handleInitiateRevoke = async (adminToRevoke: BackendAdminAssignment) => {
     setActionError(null);
     setSuccessMessage(null);
 
-    const isSelfRevoke = adminToRevoke.walletAddress === address;
-    const superAdmins = admins.filter((a) => a.roleName === "super_admin");
-    const isLastSuperAdmin = adminToRevoke.roleName === "super_admin" && superAdmins.length <= 1;
+    const fresh = await queryClient.fetchQuery({
+      queryKey: userKeys.adminAdmins(scope),
+      queryFn: async () => {
+        const res = await apiClient.get<BackendAdminAssignment[]>("/admin/admins", undefined, { expectScope: scope });
+        return res.data;
+      },
+      staleTime: 0,
+    });
+    const plan = planRevoke(adminToRevoke.walletAddress, address ?? null, fresh);
+    const isSelfRevoke = plan.warnings.includes("SELF_REVOKE");
+    const isLastSuperAdmin = plan.blocked === "LAST_SUPER_ADMIN_REVOKE";
 
     setPendingAction({
       type: "revoke",
@@ -124,6 +161,8 @@ function AdminRolesContent() {
       roleName: adminToRevoke.roleName,
       isSelfRevoke,
       isLastSuperAdmin,
+      idempotencyKey: crypto.randomUUID(),
+      plan,
     });
   };
 
@@ -131,39 +170,60 @@ function AdminRolesContent() {
     if (!pendingAction) return;
     setActionError(null);
     setSuccessMessage(null);
+    const action = pendingAction;
+    const reread = async () => {
+      const res = await apiClient.get<BackendAdminAssignment[]>("/admin/admins", undefined, { expectScope: scope });
+      return res.data;
+    };
 
     try {
-      if (pendingAction.type === "grant") {
+      if (action.type === "grant") {
         await withSession(
           () =>
             grantMutation.mutateAsync({
-              walletAddress: pendingAction.walletAddress,
-              roleName: pendingAction.roleName!,
+              walletAddress: action.walletAddress,
+              roleName: action.roleName!,
+              idempotencyKey: action.idempotencyKey,
             }),
-          `grant role ${pendingAction.roleName} to ${pendingAction.walletAddress}`,
+          `grant role ${action.roleName} to ${action.walletAddress}`,
         );
-        setSuccessMessage(`Successfully granted role ${pendingAction.roleName} to ${pendingAction.walletAddress}`);
+        setSuccessMessage(`Successfully granted role ${action.roleName} to ${action.walletAddress}`);
         setTargetAddress("");
       } else {
         await withSession(
           () =>
             revokeMutation.mutateAsync({
-              walletAddress: pendingAction.walletAddress,
+              walletAddress: action.walletAddress,
+              idempotencyKey: action.idempotencyKey,
             }),
-          `revoke admin role from ${pendingAction.walletAddress}`,
+          `revoke admin role from ${action.walletAddress}`,
         );
-        setSuccessMessage(`Successfully revoked role from ${pendingAction.walletAddress}`);
+        setSuccessMessage(`Successfully revoked role from ${action.walletAddress}`);
       }
       setPendingAction(null);
     } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.status === 403) {
-          void refreshPermissions();
-        }
-        setActionError(err.serverMessage || err.message);
-      } else {
-        setActionError(err instanceof Error ? err.message : "Action failed");
+      const plan = action.plan ?? planRevoke(action.walletAddress, address ?? null, []);
+      const view = await classifyRoleError(err, plan, action.walletAddress, reread);
+      if (view === "succeeded") {
+        setSuccessMessage(
+          action.type === "grant"
+            ? `Successfully granted role ${action.roleName} to ${action.walletAddress}`
+            : `Successfully revoked role from ${action.walletAddress}`,
+        );
+        setPendingAction(null);
+        await Promise.all([rolesQuery.refetch(), adminsQuery.refetch(), refreshPermissions()]);
+        broadcastAdminChange(scope);
+        return;
       }
+      if (view.kind === "last-super-admin" || view.kind === "not-found") {
+        await Promise.all([adminsQuery.refetch(), refreshPermissions()]);
+      }
+      if (view.kind === "forbidden") {
+        // Do not treat every 403 as a permission change.
+      } else if (view.kind === "step-up") {
+        // Step-up prompt, not a permission refresh.
+      }
+      setActionError(roleErrorText(view));
     }
   };
 
@@ -322,7 +382,7 @@ function AdminRolesContent() {
             <Icon name="person_add" className="text-primary text-xl" />
             Grant Admin Role
           </h2>
-          <form onSubmit={handleInitiateGrant} className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+          <form onSubmit={(e) => void handleInitiateGrant(e)} className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
             <div className="md:col-span-6 space-y-1">
               <label className="font-label-caps text-label-caps text-on-surface-variant block">
                 ADMIN WALLET ADDRESS (G… STRKEY)
@@ -420,7 +480,7 @@ function AdminRolesContent() {
                         {can("admin.manage") ? (
                           <button
                             type="button"
-                            onClick={() => handleInitiateRevoke(adm)}
+                            onClick={() => void handleInitiateRevoke(adm)}
                             className="text-xs text-error underline hover:text-error/80 disabled:opacity-50"
                           >
                             Revoke
