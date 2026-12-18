@@ -9,6 +9,7 @@ import {
   JournalUnavailableError,
   checkSettlement,
   inspectPaymentHeader,
+  validateSignedPaymentHeader,
   withTraceLock,
   type JournalEntry,
   type PaymentJournal,
@@ -372,6 +373,7 @@ export async function unlockTrace(opts: UnlockOptions, deps: UnlockDeps): Promis
 
     opts.signal?.throwIfAborted();
     const paymentHeader = await deps.sign(first.paymentRequired, requirement);
+    const verifiedAuth = validateSignedPaymentHeader(paymentHeader, requirement, opts.wallet);
     const now = Date.now();
     const entry: JournalEntry = {
       id: crypto.randomUUID(),
@@ -383,6 +385,7 @@ export async function unlockTrace(opts: UnlockOptions, deps: UnlockDeps): Promis
       amountRaw: requirement.amount,
       paymentHeader,
       ...inspectPaymentHeader(paymentHeader, opts.wallet),
+      ...verifiedAuth,
       state: "signed",
       attempts: 0,
       createdAt: now,
