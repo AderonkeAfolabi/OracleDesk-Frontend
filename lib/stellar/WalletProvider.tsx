@@ -19,6 +19,7 @@ import { TransactionTrackerProvider } from "./tx-tracker";
 import { StepUpDialog } from "@/components/auth/step-up-dialog";
 import { storedPushWallet, unsubscribe as unsubscribePush } from "@/lib/notifications/push";
 import { LedgerInvalidator } from "./ledger-invalidation";
+import { refreshMarketListHead } from "@/lib/realtime/market-list-sync";
 import { getIndex, saveIndex, seedIndex, sortAndDedupeMarketIds } from "./wallet-market-index";
 import { integrityMonitor, registerQueryInvalidator } from "./integrity-monitor";
 import { getStoredSessionId, onAuthInvalid, onAuthSessionChanged } from "@/lib/api/client";
@@ -410,6 +411,9 @@ export function WalletProvider({ children, kitLoader = loadStellarWalletsKit, rp
     const invalidator = new LedgerInvalidator({
       queryClient,
       getUserAddress: () => address,
+      onMarketListChanged: () => {
+        void refreshMarketListHead(queryClient);
+      },
     });
     if (address) {
       invalidator.onDecodedEvents(async (events, ledger, gap) => {

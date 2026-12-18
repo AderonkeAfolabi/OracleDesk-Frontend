@@ -21,6 +21,8 @@ export interface DiagnosticsInput {
   userAgent?: string;
   nextVersion?: string;
   integrity?: Record<string, IntegrityResult>;
+  realtime?: { since: number; networks: Record<string, unknown>; transitions: unknown[] };
+  session?: Record<string, unknown>;
 }
 
 export interface DiagnosticsBundle {
@@ -81,6 +83,8 @@ export function buildDiagnostics(input: DiagnosticsInput): DiagnosticsBundle {
     simulations: input.simulations,
     rpc: input.rpc ?? null,
     userAgent: input.userAgent ?? null,
+    ...(input.realtime ? { realtime: input.realtime } : {}),
+    ...(input.session ? { session: input.session } : {}),
     ...(contractsSection ? { contracts: contractsSection } : {}),
   };
   return redact(JSON.parse(JSON.stringify(bundle, bigintReplacer))) as DiagnosticsBundle;
