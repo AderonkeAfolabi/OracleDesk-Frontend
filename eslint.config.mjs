@@ -3,6 +3,7 @@ import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 import noAriaInvalidWithoutDescribedbyRule from "./eslint-rules/no-aria-invalid-without-describedby.mjs";
+import noLiteralMessageRule from "./eslint-rules/no-literal-message.mjs";
 // React Compiler lint plugin (issue #152). Install with:
 //   npm install --save-dev eslint-plugin-react-compiler
 // When the package is not present the import resolves to null and the rules
@@ -96,6 +97,7 @@ const i18nPlugin = {
         };
       },
     },
+    "no-literal-message": noLiteralMessageRule,
   },
 };
 
@@ -200,9 +202,20 @@ const eslintConfig = defineConfig([
   },
   {
     // Surfaces migrated to the i18n catalog: new English literals fail lint.
-    files: ["components/layout/Navbar.tsx", "components/layout/WalletDropdown.tsx"],
+    files: [
+      "components/layout/Navbar.tsx",
+      "components/layout/WalletDropdown.tsx",
+      "app/copy-trade/page.tsx",
+      "components/market/buy-ticket.tsx",
+      "app/portfolio/page.tsx",
+      "app/markets/page-client.tsx",
+      "app/settings/page.tsx",
+    ],
     plugins: { i18n: i18nPlugin },
-    rules: { "i18n/no-literal-text": "error" },
+    rules: {
+      "i18n/no-literal-text": "error",
+      "i18n/no-literal-message": "error",
+    },
   },
 ]);
 

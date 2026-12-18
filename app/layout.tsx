@@ -24,6 +24,12 @@ import { DirectionProvider } from "@/components/layout/DirectionProvider";
 import { dirForLocale, type Dir } from "@/lib/i18n/direction";
 import { I18nProvider } from "@/lib/i18n/provider";
 
+// Perf CI only; dead-code-eliminated in normal builds (literal compare).
+const kitLoader =
+  process.env.NEXT_PUBLIC_PERF_FAKE_WALLET === "1"
+    ? () => import("@/lib/stellar/testing/perf-wallet-kit").then((m) => m.loadPerfWalletKit())
+    : undefined;
+
 const geistSans = Geist({
   subsets: ["latin"],
   variable: "--font-geist-sans",
@@ -81,7 +87,7 @@ export default function RootLayout({
         </a>
         <BuildIdentityBanner />
         <PwaRegistrar>
-          <WalletProvider>
+          <WalletProvider kitLoader={kitLoader}>
             <ViewedAddressProvider>
             <CopyTradeReconciler />
             <ErrorReportingInit />

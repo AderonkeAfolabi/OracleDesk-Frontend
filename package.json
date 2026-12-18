@@ -35,6 +35,7 @@
     "scan:secrets": "node scripts/scan-build-secrets.mjs",
     "install:allowed-scripts": "node scripts/run-allowed-install-scripts.mjs",
     "perf:lhci": "node scripts/run-lhci.mjs",
+    "check:route-budgets": "node scripts/check-route-budgets.mjs",
     "e2e:x402": "vitest run --config vitest.x402.config.mts",
     "e2e:testnet": "vitest run --config vitest.e2e.config.mts"
   },
@@ -72,6 +73,7 @@
   },
   "devDependencies": {
     "@formatjs/icu-messageformat-parser": "3.5.23",
+    "@lhci/cli": "^0.14.0",
     "@stryker-mutator/core": "^10.1.1",
     "@stryker-mutator/typescript-checker": "^10.1.1",
     "@stryker-mutator/vitest-runner": "^10.1.1",

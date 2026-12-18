@@ -2,41 +2,22 @@
 
 /**
  * Shows resolver committee membership, rounds and pending rotations for a market.
- * Issue #231
+ * Issue #231, live data via #447
  */
 
-import React, { useEffect, useState } from "react";
+import React from "react";
 import { shortAddress } from "@/lib/stellar/units";
+import { useResolverCommittee } from "@/lib/hooks/useResolverCommittee";
+import type { Committee, CommitteeRef } from "@/lib/stellar/generated/resolver";
+import type { PendingRotation } from "@/lib/stellar/resolver-committee";
+import { getLedgerNow } from "@/lib/stellar/ledger-clock";
 
-export interface CommitteeMember {
-  address: string;
-  weight?: number;
-}
-
-export interface CommitteeRotation {
-  proposedAt: number;
-  rotationDelay: number;
-  newMembers: CommitteeMember[];
-  newThreshold: number;
-  executeAfter: number;
-  executed: boolean;
-}
-
-export interface CommitteeInfo {
-  committeeId: bigint;
-  admin: string;
-  members: CommitteeMember[];
-  threshold: number;
-  epoch: number;
-  rotationDelay: number;
-  pendingRotation?: CommitteeRotation;
-  minEpoch?: number;
-  maxRotationDelta?: number;
-  disputeWindow?: number;
-}
-
-interface CommitteePanelProps {
-  committeeInfo: CommitteeInfo;
+export interface CommitteePanelProps {
+  refInfo: CommitteeRef;
+  committee: Committee;
+  pending: PendingRotation | null;
+  pinned: { committeeId: bigint; epoch: number } | null;
+  inForce: { members: string[]; threshold: number } | null;
   className?: string;
 }
 
@@ -46,81 +27,110 @@ function formatDuration(seconds: number): string {
   return `${Math.floor(seconds / 86400)}d`;
 }
 
-export function CommitteePanel({ committeeInfo, className = "" }: CommitteePanelProps) {
-  const { committeeId, admin, members, threshold, epoch, rotationDelay, pendingRotation, disputeWindow } = committeeInfo;
-  const [now, setNow] = useState(Date.now());
+export function CommitteePanel({ refInfo, committee, pending, pinned, inForce, className = "" }: CommitteePanelProps) {
+  const nowSec = getLedgerNow() ?? Math.floor(Date.now() / 1000);
+  const canExecuteRotation = pending !== null && nowSec >= pending.executableAt;
 
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 10_000);
-    return () => clearInterval(timer);
-  }, []);
-
-  const canExecuteRotation = pendingRotation && now >= pendingRotation.executeAfter * 1000 && !pendingRotation.executed;
+  const currentMembers = committee.members;
+  const pendingSet = pending ? new Set(pending.members) : null;
+  const added = pendingSet ? pending.members.filter((m) => !currentMembers.includes(m)) : [];
+  const removed = pendingSet ? currentMembers.filter((m) => !pendingSet.has(m)) : [];
 
   return (
     <div className={`rounded-lg border border-outline-variant bg-surface-container-lowest p-4 ${className}`}>
       <div className="mb-3 flex items-center justify-between">
         <h3 className="font-headline-sm text-sm font-semibold text-on-surface">
-          Committee #{committeeId.toString()}
+          Committee #{refInfo.committee_id.toString()}
         </h3>
         <span className="rounded bg-surface-container px-2 py-0.5 text-xs text-on-surface-variant">
-          Epoch {epoch}
+          Epoch {committee.epoch}
         </span>
       </div>
 
       <dl className="mb-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
         <dt className="text-on-surface-variant">Admin</dt>
-        <dd className="font-data-mono text-on-surface">{shortAddress(admin, 6, 4)}</dd>
+        <dd className="font-data-mono text-on-surface">{shortAddress(committee.admin, 6, 4)}</dd>
         <dt className="text-on-surface-variant">Threshold</dt>
-        <dd className="text-on-surface">{threshold} of {members.length}</dd>
+        <dd className="text-on-surface">{committee.threshold} of {committee.members.length}</dd>
         <dt className="text-on-surface-variant">Rotation delay</dt>
-        <dd className="text-on-surface">{formatDuration(rotationDelay)}</dd>
-        {disputeWindow != null && (
-          <>
-            <dt className="text-on-surface-variant">Dispute window</dt>
-            <dd className="text-on-surface">{formatDuration(disputeWindow)}</dd>
-          </>
-        )}
+        <dd className="text-on-surface">{formatDuration(Number(committee.rotation_delay))}</dd>
+        <dt className="text-on-surface-variant">Min epoch</dt>
+        <dd className="text-on-surface">{refInfo.min_epoch}</dd>
+        <dt className="text-on-surface-variant">Max rotation delta</dt>
+        <dd className="text-on-surface">{refInfo.max_rotation_delta}</dd>
+        <dt className="text-on-surface-variant">Dispute window</dt>
+        <dd className="text-on-surface">{formatDuration(Number(refInfo.dispute_window))}</dd>
       </dl>
 
+      {committee.epoch - refInfo.min_epoch >= refInfo.max_rotation_delta - 1 && (
+        <div role="alert" className="mb-3 rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300">
+          Rotation is within one step of max_rotation_delta ({refInfo.max_rotation_delta}).
+        </div>
+      )}
+
       <div className="mb-3">
-        <p className="mb-1 text-xs font-medium text-on-surface-variant">Members ({members.length})</p>
+        <p className="mb-1 text-xs font-medium text-on-surface-variant">Members ({currentMembers.length})</p>
         <ul className="space-y-0.5">
-          {members.map((m) => (
-            <li key={m.address} className="flex items-center justify-between text-xs">
-              <span className="font-data-mono text-on-surface">{shortAddress(m.address, 8, 4)}</span>
-              {m.weight != null && (
-                <span className="text-on-surface-variant">weight {m.weight}</span>
-              )}
+          {currentMembers.map((address) => (
+            <li key={address} className="flex items-center justify-between text-xs">
+              <span className="font-data-mono text-on-surface">{shortAddress(address, 8, 4)}</span>
             </li>
           ))}
         </ul>
       </div>
 
-      {pendingRotation && !pendingRotation.executed && (
-        <div className="rounded border border-amber-200 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950">
-          <p className="mb-2 text-xs font-semibold text-amber-800 dark:text-amber-300">
-            Pending rotation — {canExecuteRotation ? "ready to execute" : `executable in ${formatDuration(Math.max(0, Math.floor((pendingRotation.executeAfter * 1000 - now) / 1000)))}`}
-          </p>
-          <p className="mb-1 text-xs text-amber-700 dark:text-amber-400">
-            New threshold: {pendingRotation.newThreshold} of {pendingRotation.newMembers.length}
+      {pinned && inForce && (
+        <div className="mb-3">
+          <p className="mb-1 text-xs font-medium text-on-surface-variant">
+            In force at pinned epoch {pinned.epoch} ({inForce.members.length})
           </p>
           <ul className="space-y-0.5">
-            {pendingRotation.newMembers.map((m) => (
-              <li key={m.address} className="font-data-mono text-xs text-amber-700 dark:text-amber-400">
-                {shortAddress(m.address, 8, 4)}
+            {inForce.members.map((address) => (
+              <li key={address} className="font-data-mono text-xs text-on-surface">
+                {shortAddress(address, 8, 4)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {pending && (
+        <div className="rounded border border-amber-200 bg-amber-50 p-3 dark:border-amber-900 dark:bg-amber-950">
+          <p className="mb-2 text-xs font-semibold text-amber-800 dark:text-amber-300">
+            Pending rotation —{" "}
+            {canExecuteRotation
+              ? "ready to execute"
+              : `executable in ${formatDuration(Math.max(0, pending.executableAt - nowSec))}`}
+          </p>
+          <p className="mb-1 text-xs text-amber-700 dark:text-amber-400">
+            New threshold: {pending.threshold} of {pending.members.length}
+          </p>
+          {added.length > 0 && (
+            <p className="mb-1 text-xs text-amber-700 dark:text-amber-400">
+              Added: {added.map((m) => shortAddress(m, 6, 4)).join(", ")}
+            </p>
+          )}
+          {removed.length > 0 && (
+            <p className="mb-1 text-xs text-amber-700 dark:text-amber-400">
+              Removed: {removed.map((m) => shortAddress(m, 6, 4)).join(", ")}
+            </p>
+          )}
+          <ul className="space-y-0.5">
+            {pending.members.map((m) => (
+              <li key={m} className="font-data-mono text-xs text-amber-700 dark:text-amber-400">
+                {shortAddress(m, 8, 4)}
               </li>
             ))}
           </ul>
           {canExecuteRotation && (
             <p className="mt-2 text-xs text-on-surface-variant">
-              Call <code className="font-data-mono">execute_rotation(#{committeeId.toString()})</code> on the resolver contract to apply this rotation.
+              Rotation can be executed.
             </p>
           )}
         </div>
       )}
 
-      {(!pendingRotation || pendingRotation.executed) && (
+      {!pending && (
         <p className="text-xs text-on-surface-variant">No pending rotation.</p>
       )}
     </div>
@@ -131,54 +141,35 @@ export function CommitteePanel({ committeeInfo, className = "" }: CommitteePanel
  * Fetches and displays the committee for a market that uses `ResolutionSpec::Committee`.
  */
 interface MarketCommitteeSectionProps {
-  marketId: string;
-  committeeId: bigint;
-  minEpoch?: number;
-  disputeWindow?: number;
+  marketId: bigint;
 }
 
-export function MarketCommitteeSection({ marketId: _marketId, committeeId, minEpoch, disputeWindow }: MarketCommitteeSectionProps) {
-  const [info, setInfo] = useState<CommitteeInfo | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+export function MarketCommitteeSection({ marketId }: MarketCommitteeSectionProps) {
+  const { data, isLoading, error } = useResolverCommittee(marketId);
 
-  useEffect(() => {
-    setLoading(true);
-    setError(null);
-    // Dynamically import the resolver client to avoid loading it in every route
-    import("@/lib/stellar/generated/resolver").then(async (mod) => {
-      try {
-        // The resolver binding's get_committee returns a Committee struct.
-        // We use a simulation call (read-only) to fetch it.
-        const result = await (mod as unknown as { Client: { new(opts: unknown): { get_committee(args: { committee_id: bigint }): Promise<{ result: unknown }> } } }).Client;
-        // Fall through to placeholder if the binding API changed
-        void result;
-        setError("Committee fetch requires a configured resolver client. Connect a wallet to load live data.");
-      } catch {
-        setError("Could not load committee data.");
-      } finally {
-        setLoading(false);
-      }
-    }).catch(() => {
-      setError("Resolver binding unavailable.");
-      setLoading(false);
-    });
-  }, [committeeId]);
+  if (isLoading || data?.status === "loading") {
+    return <div className="text-xs text-on-surface-variant">Loading committee…</div>;
+  }
+  if (data?.status === "archived") {
+    return (
+      <div className="text-xs text-on-surface-variant">
+        Committee data is archived on the ledger; it must be restored before attestation.
+      </div>
+    );
+  }
+  if (data?.status === "error") {
+    return <div className="text-xs text-error">{data.message}</div>;
+  }
+  if (!data || data.status === "not-committee") return null;
+  if (error) return <div className="text-xs text-error">Could not load committee data.</div>;
 
-  // Show a static placeholder until live data is wired through the resolver hook
-  if (loading) return <div className="text-xs text-on-surface-variant">Loading committee…</div>;
-  if (error && !info) return (
-    <CommitteePanel committeeInfo={{
-      committeeId,
-      admin: "—",
-      members: [],
-      threshold: 0,
-      epoch: 0,
-      rotationDelay: 86400,
-      minEpoch,
-      disputeWindow,
-    }} />
+  return (
+    <CommitteePanel
+      refInfo={data.ref}
+      committee={data.committee}
+      pending={data.pending}
+      pinned={data.pinned}
+      inForce={data.inForce}
+    />
   );
-  if (!info) return null;
-  return <CommitteePanel committeeInfo={info} />;
 }

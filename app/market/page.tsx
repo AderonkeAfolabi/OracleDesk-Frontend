@@ -11,9 +11,10 @@ import { DepthChart } from "@/components/charts/depth-chart";
 import { DemoBadge } from "@/components/ui/demo-badge";
 import { SafeText } from "@/components/safe-text";
 import { asDemoId, parseMarketPageParams, routes } from "@/lib/routes";
-// Issue #231: lazy-load committee panel for markets using ResolutionSpec::Committee
+// Issue #231/#447: lazy-load committee section for markets using ResolutionSpec::Committee
 import dynamic from "next/dynamic";
-const CommitteePanel = dynamic(() => import("@/components/market/committee-panel").then((m) => ({ default: m.CommitteePanel })), { ssr: false, loading: () => null });
+import { useResolverCommittee } from "@/lib/hooks/useResolverCommittee";
+const MarketCommitteeSection = dynamic(() => import("@/components/market/committee-panel").then((m) => ({ default: m.MarketCommitteeSection })), { ssr: false, loading: () => null });
 
 const MarketHeader = () => {
   return (
@@ -78,6 +79,16 @@ const MarketPriceSection = () => {
   const onChainId = parsed.ok ? parsed.onChainId : null;
   const { points } = usePriceHistory(onChainId);
   return <PriceChart points={points} onChainMarketId={onChainId} />;
+};
+
+/** Renders the committee section only when the market has a CommitteeRef. */
+const MarketCommitteeSlot = () => {
+  const searchParams = useSearchParams();
+  const parsed = parseMarketPageParams(searchParams);
+  const onChainId = parsed.ok ? parsed.onChainId : null;
+  const { data } = useResolverCommittee(onChainId);
+  if (!onChainId || data?.status === "not-committee" || data === undefined) return null;
+  return <MarketCommitteeSection marketId={onChainId} />;
 };
 
 const MarketPriceSkeleton = () => (
@@ -375,6 +386,10 @@ export default function MarketDetail() {
           <div className="col-span-12 lg:col-span-8 space-y-gutter">
             <Suspense fallback={<MarketPriceSkeleton />}>
               <MarketPriceSection />
+            </Suspense>
+
+            <Suspense fallback={null}>
+              <MarketCommitteeSlot />
             </Suspense>
             
             <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter">

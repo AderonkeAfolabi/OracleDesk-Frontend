@@ -197,7 +197,53 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Admin RBAC fixtures for /admin/agents and related pages (issue #419).
+  if (url.pathname === "/api/v1/admin/admins" || url.pathname === "/admin/admins") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true,
+      data: [
+        {
+          // Matches PERF_ADDRESS from lib/stellar/testing/perf-wallet-kit.ts (seed 7).
+          walletAddress: process.env.PERF_ADDRESS || "GBPERFWALLETPLACEHOLDERXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+          roleName: "super_admin",
+          assignedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      error: null,
+    }));
+    return;
+  }
+  if (url.pathname === "/api/v1/admin/roles" || url.pathname === "/admin/roles") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true,
+      data: [
+        { name: "super_admin", permissions: ["admin.read", "admin.manage", "agents.manage"], adminCount: 1 },
+        { name: "admin", permissions: ["admin.read", "agents.manage"], adminCount: 0 },
+      ],
+      error: null,
+    }));
+    return;
+  }
+  if (url.pathname === "/api/v1/auth/session" || url.pathname === "/auth/session") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, data: { authenticated: true }, error: null }));
+    return;
+  }
+  if (url.pathname === "/api/v1/portfolio" || url.pathname === "/portfolio") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, data: { positions: [], totalValue: "0" }, error: null }));
+    return;
+  }
+  if (url.pathname === "/api/v1/traces" || url.pathname === "/traces") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, data: [], error: null }));
+    return;
+  }
+
   // Fallback 404
+  console.warn(`[mock-server] unknown path: ${url.pathname}`);
   res.writeHead(404, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: "Not found", path: url.pathname }));
 });
