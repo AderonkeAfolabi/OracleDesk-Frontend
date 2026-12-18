@@ -27,12 +27,11 @@ export interface CopyTradeConfirmedEvent {
 }
 
 export interface PaymentConfirmedEvent {
+  subscriptionId: string;
+  type: "DAILY_PASS" | "PER_TRACE";
   txHash: string;
-  paymentId?: string;
-  status: "CONFIRMED" | "VERIFIED";
   amountRaw: string;
-  confirmedAt?: string;
-  expiresAt?: string;
+  expiresAt: string | null;
 }
 
 export interface PassExpiringEvent {
@@ -189,12 +188,11 @@ export function isCopyTradeConfirmedEvent(v: unknown): v is CopyTradeConfirmedEv
  */
 export function isPaymentConfirmedEvent(v: unknown): v is PaymentConfirmedEvent {
   if (!object(v)) return false;
+  if (!isBoundedString(v.subscriptionId)) return false;
+  if (v.type !== "DAILY_PASS" && v.type !== "PER_TRACE") return false;
   if (!isHash(v.txHash)) return false;
-  if (v.paymentId !== undefined && !isBoundedString(v.paymentId)) return false;
-  if (v.status !== "CONFIRMED" && v.status !== "VERIFIED") return false;
   if (!isRaw(v.amountRaw)) return false;
-  if (!isOptionalBoundedIsoDate(v.confirmedAt)) return false;
-  if (!isOptionalBoundedIsoDate(v.expiresAt)) return false;
+  if (v.expiresAt !== null && !isBoundedIsoDate(v.expiresAt)) return false;
   return true;
 }
 

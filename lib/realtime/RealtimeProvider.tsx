@@ -29,6 +29,7 @@ import { parseReasoningPublished, parseTradeExecuted } from "@/lib/validation/ev
 import { REALTIME_CHANNEL, REALTIME_LEADER_LOCK, runWhileLeader, type RelayMessage } from "./leader";
 import { realtimeTelemetry, recordAccepted, recordDropped } from "./telemetry";
 import { patchMarketListPrices } from "./market-list-sync";
+import { userKeys } from "@/lib/query/keys";
 
 const RELAY_EVENTS = ["TRADE_EXECUTED", "REASONING_PUBLISHED"] as const;
 type RelayEventName = (typeof RELAY_EVENTS)[number];
@@ -317,21 +318,16 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
         void routePrivateRealtimeEvent(event, {
           scope,
           ticket,
+          onPerTraceConfirmed: () => {
+            if (isCurrentConnection()) void queryClient.invalidateQueries({ queryKey: userKeys.root(scope) });
+          },
           onPassExpiring: (ev) => {
             if (!isCurrentConnection()) return;
             setPassExpiring(ev.payload);
-            for (const listener of privateListeners) {
-              listener(ev, connWallet);
-            }
           },
-          // Only verified exits, carrying resolved on-chain ids, reach listeners.
-          onPositionExited: (exit) => {
-            if (!connectionAuthenticated || !isCurrentConnection()) return;
-            const verified: PrivateListenerEvent = { type: "POSITION_EXIT_VERIFIED", payload: exit, receivedAt: event.receivedAt };
-            for (const listener of privateListeners) {
-              listener(verified, connWallet);
-            }
-          },
+        }).then(() => {
+          if (!isCurrentConnection()) return;
+          for (const listener of privateListeners) listener(event, connWallet);
         });
       };
 
@@ -354,7 +350,7 @@ export function RealtimeProvider({ children, socketFactory = io as unknown as So
           return;
         }
         recordAccepted("PAYMENT_CONFIRMED");
-        handlePrivate({ type: "PAYMENT_CONFIRMED", payload, receivedAt: Date.now() });
+        handlePrivate({ type: "PAYMENT_CONFIRMED", payload: { ...payload, txHash: payload.txHash.toLowerCase() }, receivedAt: Date.now() });
       });
 
       socket.on("PASS_EXPIRING", (payload: unknown) => {
