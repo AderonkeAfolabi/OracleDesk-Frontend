@@ -67,8 +67,13 @@ export interface TraceFlag {
 export type TraceVerdict =
   | "Valid"
   | "HashMismatch"
+  | "Unsigned"
+  | "WrongAgent"
+  | "Unknown"
   | { Flagged: string }
-  | { AgentRevokedAfter: bigint };
+  | { AgentRevokedAfter: bigint }
+  | { KeyCompromised: bigint }
+  | { Late: true };
 
 /**
  * Evaluates the verdict of a trace locally matching contract trace_verdict:

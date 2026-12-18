@@ -179,3 +179,42 @@ export async function getMarketGenerationStatus(id: string, options?: ApiRequest
   const { data } = await apiClient.get<GenerationJob>(apiPath`/markets/generation-status/${jobId(id)}`, undefined, options);
   return data;
 }
+
+// ── Market provenance (#479) ──
+import { z } from "zod";
+
+const LinkStatus = z.enum(["VERIFIED", "MISMATCH", "PENDING", "UNAVAILABLE", "NOT_APPLICABLE"]);
+const StrMap = z.record(z.string(), z.string());
+export const ProvenanceLinkSchema = z.object({
+  name: z.string().max(64),
+  status: LinkStatus,
+  reason: z.string().max(2000).optional(),
+  expected: StrMap.optional(),
+  observed: StrMap.optional(),
+  evidence: StrMap.optional(),
+  verifyCommand: z.string().max(4000).optional(),
+});
+export const MarketProvenanceSchema = z.object({
+  marketId: z.string(),
+  onChainMarketId: z.string().nullable(),
+  asOfLedger: z.number().nullable(),
+  inputsDigest: z.string(),
+  links: z.array(ProvenanceLinkSchema).max(32),
+  traces: z.array(z.object({
+    traceId: z.string(),
+    onChainTraceId: z.string().nullable(),
+    links: z.array(ProvenanceLinkSchema).max(8),
+  })).max(500),
+  summary: z.object({ verified: z.number(), mismatched: z.number(), pending: z.number(), unavailable: z.number() }),
+});
+
+export type ProvenanceLink = z.infer<typeof ProvenanceLinkSchema>;
+export type MarketProvenance = z.infer<typeof MarketProvenanceSchema>;
+
+export async function getMarketProvenanceByOnChainId(onChainId: string, options?: ApiRequestOptions) {
+  return apiClient.get(
+    apiPath`/markets/on-chain/${assertValid(parseU64(onChainId), "on-chain market id")}/provenance`,
+    undefined,
+    { ...options, schema: MarketProvenanceSchema },
+  );
+}

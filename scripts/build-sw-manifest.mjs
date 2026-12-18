@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 // Writes the service worker's precache list for the build that just finished.
 //
 //   next build && node scripts/build-sw-manifest.mjs
@@ -54,6 +54,14 @@ export function buildManifest(nextDir) {
 
   const assets = assetPaths.map((p) => `/_next/static/${p}`);
 
+  // Precache the SW message catalog so the first push after install works offline.
+  const messagesPath = join(staticDir, "sw", `messages-${buildId}.json`);
+  if (existsSync(messagesPath)) {
+    const messagesRel = `sw/messages-${buildId}.json`;
+    assetPaths.push(messagesRel);
+    assets.push(`/_next/static/${messagesRel}`);
+  }
+
   const files = {};
   for (const p of assetPaths) {
     const fullPath = join(staticDir, p);
@@ -93,5 +101,6 @@ export function writeManifest(nextDir) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..");
   const { out, manifest } = writeManifest(join(root, ".next"));
-  console.log(`sw precache: ${manifest.routes.length} routes, ${manifest.assets.length} assets → ${relative(root, out)}`);
+  console.log(`sw precache: ${manifest.routes.length} routes, ${manifest.assets.length} assets â†’ ${relative(root, out)}`);
 }
+

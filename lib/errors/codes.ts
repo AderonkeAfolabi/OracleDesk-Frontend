@@ -1,4 +1,4 @@
-import { Errors as MarketCoreErrors } from "@/lib/stellar/generated/market-core";
+﻿import { Errors as MarketCoreErrors } from "@/lib/stellar/generated/market-core";
 import { Errors as TreasuryErrors } from "@/lib/stellar/generated/treasury";
 import { Errors as ResolverErrors } from "@/lib/stellar/generated/resolver";
 import { Errors as ReasoningRegistryErrors } from "@/lib/stellar/generated/reasoning-registry";
@@ -68,7 +68,7 @@ export const API_ERROR_CODES = [
   "UNAUTHORIZED",
   "UNSUPPORTED_ADMIN_KIND",
   "VALIDATION_ERROR",
-  "TRACE_LOCKED",
+  "TRACE_LOCKED",`n  "TRACE_NOT_TRUSTED",
   "BACKEND_UNREACHABLE",
   "HTTP_UNKNOWN",
 ] as const;
@@ -97,3 +97,4 @@ export function contractCodes(): ContractCode[] {
   }
   return codes;
 }
+

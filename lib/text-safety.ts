@@ -329,3 +329,13 @@ export function analyzeTextSafety(rawText: unknown): TextSafetyAnalysis {
     safeTruncated,
   };
 }
+
+/** Strip bidi/invisible characters, truncate by code points, wrap in FSI…PDI. */
+export function isolateUntrusted(raw: string, maxCodePoints = 120): string {
+  const cleaned = [...raw].filter((ch) => {
+    const cp = ch.codePointAt(0)!;
+    return !BIDI_CODE_POINTS.has(cp) && !INVISIBLE_CODE_POINTS.has(cp) && cp >= 0x20;
+  });
+  const cut = cleaned.length > maxCodePoints ? [...cleaned.slice(0, maxCodePoints - 1), "\u2026"] : cleaned;
+  return `\u2068${cut.join("")}\u2069`;
+}
