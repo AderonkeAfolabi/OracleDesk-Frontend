@@ -341,6 +341,7 @@ export function useUsdcBalanceState(owner: ViewedAddress | string | null | undef
 
 export interface AccountReserveState extends AccountReserve {
   funded: boolean;
+  baseReserveSource: BaseReserveSource;
 }
 
 /**
@@ -359,9 +360,11 @@ export function useAccountReserve(address: string | null | undefined) {
           minBalance: 0n,
           sellingLiabilities: 0n,
           spendable: 0n,
+          deficit: 0n,
           subentries: 0,
           sponsoring: 0,
           sponsored: 0,
+          baseReserveSource: "default",
         };
       }
       try {
@@ -379,20 +382,15 @@ export function useAccountReserve(address: string | null | undefined) {
             minBalance: 0n,
             sellingLiabilities: 0n,
             spendable: 0n,
+            deficit: 0n,
             subentries: 0,
             sponsoring: 0,
             sponsored: 0,
+            baseReserveSource: "default",
           };
         }
 
-        let accountEntry: xdr.AccountEntry | null = null;
-        const raw = res.entries[0] as unknown as { val?: xdr.LedgerEntryData; xdr?: string };
-        if (raw.val && typeof raw.val.account === "function") {
-          accountEntry = raw.val.account();
-        } else if (typeof raw.xdr === "string") {
-          const ledgerEntryData = xdr.LedgerEntryData.fromXDR(raw.xdr, "base64");
-          accountEntry = ledgerEntryData.account();
-        }
+        const accountEntry = decodeAccountEntry(res.entries[0]);
 
         if (!accountEntry) {
           return {
@@ -401,17 +399,20 @@ export function useAccountReserve(address: string | null | undefined) {
             minBalance: 0n,
             sellingLiabilities: 0n,
             spendable: 0n,
+            deficit: 0n,
             subentries: 0,
             sponsoring: 0,
             sponsored: 0,
+            baseReserveSource: "default",
           };
         }
 
-        const baseReserve = await fetchBaseReserve();
-        const reserve = spendableXlm(accountEntry, baseReserve);
+        const baseReserve = await readBaseReserve(rpcServer());
+        const reserve = accountReserve(accountEntry, baseReserve.baseReserve);
         return {
           funded: true,
           ...reserve,
+          baseReserveSource: baseReserve.source,
         };
       } catch (err) {
         // Fall back gracefully if account fetch fails
