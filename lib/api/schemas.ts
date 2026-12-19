@@ -34,6 +34,7 @@ export const CopyTradePayloadSchema = z.object({
   outcome: z.enum(["Yes", "No"]),
   collateralInRaw: rawAmount,
   userWallet: strkey,
+  userWalletMuxed: z.string().nullable().optional(),
   traceReference: z.string().nullable().default(null),
 });
 
@@ -41,6 +42,16 @@ export const CopyTradeInitSchema = z.object({
   copyTradeId: z.string().min(1),
   transactionPayload: CopyTradePayloadSchema,
   instructions: z.string(),
+  expiresAt: z.string().optional(),
+});
+
+export const CopyTradeQuoteSchema = z.object({
+  traceId: z.string(),
+  marketId: z.string(),
+  onChainMarketId: u64Id,
+  outcome: z.enum(["Yes", "No"]),
+  collateralInRaw: rawAmount,
+  impact: z.unknown(),
 });
 
 export const GuardianTxSchema = z.object({

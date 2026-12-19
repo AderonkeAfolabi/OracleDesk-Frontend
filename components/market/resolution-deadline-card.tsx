@@ -1,5 +1,6 @@
 "use client";
 
+import { useRequiredTxReview } from "@/components/tx-review";
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import {
@@ -59,6 +60,7 @@ export function ResolutionDeadlineCard({
   const expireMut = useExpireMarket();
   const fallbackMut = useOpenFallback();
   const redeemMut = useRedeem();
+  const { review, dialog } = useRequiredTxReview();
 
   const [confirmMode, setConfirmMode] = useState<"expire" | "fallback" | null>(null);
   const [doneEffect, setDoneEffect] = useState<ExpiryEffect | null>(null);
@@ -95,16 +97,19 @@ export function ResolutionDeadlineCard({
     if (!activeMode || !activePreview?.ok) return;
     setActionError(null);
     try {
+      setConfirmMode(null);
       if (activeMode === "expire") {
         const res = await expireMut.mutateAsync({
           marketId: onChainMarketId,
           expectedEffect: activePreview.effect,
+          review,
         });
         setDoneEffect(res.effect);
       } else {
         const res = await fallbackMut.mutateAsync({
           marketId: onChainMarketId,
           expectedEffect: activePreview.effect,
+          review,
         });
         setDoneEffect(res.effect);
       }
@@ -209,6 +214,7 @@ export function ResolutionDeadlineCard({
         </div>
       )}
 
+      {dialog}
       <Dialog open={confirmMode !== null} onOpenChange={(open) => { if (!open) setConfirmMode(null); }}>
         <DialogContent>
           <DialogTitle>

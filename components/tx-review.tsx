@@ -1,8 +1,10 @@
 "use client";
 import { Icon } from "@/components/ui/icon";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { BreakerVerdict } from "@/lib/stellar/breaker";
+import type { PreparedWriteReview } from "@/lib/hooks/useStellar";
+import type { ExpiryEffect } from "@/lib/stellar/resolution-deadline";
 import type { ReviewModel } from "@/lib/stellar/tx-decode";
 import { bpsToPercent, formatUsdc } from "@/lib/stellar/units";
 import { BUILD_IDENTITY, CONTRACTS, IDENTITIES, explorerAccount, type IdentityEntry, type IdentityKey } from "@/lib/stellar/config";
@@ -56,9 +58,39 @@ interface TxReviewProps {
   confirming?: boolean;
   effects?: Effect[];
   effectViolation?: string | null;
+  resolution?: ExpiryEffect;
   breaker?: BreakerReviewInfo;
   onConfirm(): void;
   onCancel(): void;
+}
+
+export function useRequiredTxReview() {
+  const [current, setCurrent] = useState<{
+    model: ReviewModel;
+    changedFrom?: ReviewModel;
+    effects?: Effect[];
+    resolution?: ExpiryEffect;
+  } | null>(null);
+  const pending = useRef<((approved: boolean) => void) | null>(null);
+  const finish = useCallback((approved: boolean) => {
+    pending.current?.(approved);
+    pending.current = null;
+    setCurrent(null);
+  }, []);
+  useEffect(() => () => {
+    pending.current?.(false);
+    pending.current = null;
+  }, []);
+  const review = useCallback<PreparedWriteReview>((prepared, model, changedFrom, _force, effects) =>
+    new Promise<boolean>((resolve) => {
+      pending.current?.(false);
+      pending.current = resolve;
+      setCurrent({ model, changedFrom, effects, resolution: prepared.effect });
+    }), []);
+  return {
+    review,
+    dialog: current ? <TxReview {...current} onConfirm={() => finish(true)} onCancel={() => finish(false)} /> : null,
+  };
 }
 
 function formatBound(value: string | null): string {
@@ -71,7 +103,7 @@ function changed(previous: string | null | undefined, current: string | null | u
   return previous !== current;
 }
 
-export function TxReview({ model, changedFrom, confirming = false, effects, effectViolation, breaker, onConfirm, onCancel }: TxReviewProps) {
+export function TxReview({ model, changedFrom, confirming = false, effects, effectViolation, resolution, breaker, onConfirm, onCancel }: TxReviewProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [skipReview, setSkipReview] = useState(false);
@@ -180,6 +212,12 @@ export function TxReview({ model, changedFrom, confirming = false, effects, effe
                 {effectViolation}
               </div>
             )}
+            {resolution && (
+              <p className="mb-2 text-sm">
+                {resolution.kind === "resolve" ? `Resolves the market as ${resolution.outcome}.`
+                  : resolution.kind === "void" ? "Voids the market." : "Opens signer fallback."}
+              </p>
+            )}
             {effects && effects.length > 0 ? (
               <ul className="space-y-2 text-sm">
                 {effects.map((eff, index) => {
@@ -225,6 +263,16 @@ export function TxReview({ model, changedFrom, confirming = false, effects, effe
               <p className="text-xs text-on-surface-variant italic">
                 This RPC did not report effects; only the request was checked.
               </p>
+            )}
+            {effects?.some((effect) => effect.kind === "contract-aux") && (
+              <details className="mt-2 text-xs">
+                <summary>Protocol bookkeeping</summary>
+                <ul>
+                  {effects.flatMap((effect, index) => effect.kind === "contract-aux" ? [
+                    <li key={index}>{effect.contract} {effect.variant}{effect.marketId === null ? "" : ` · Market #${effect.marketId}`}</li>,
+                  ] : [])}
+                </ul>
+              </details>
             )}
           </section>
 

@@ -1,10 +1,14 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import { useWallet } from "@/lib/contexts/WalletContext";
 import { useUserScope, useUserScopeStore, ScopeChangedError } from "@/lib/query/scope";
-import { initiateCopyTrade, confirmCopyTrade } from "@/lib/api/trade";
+import { initiateCopyTrade, confirmCopyTrade, getCopyTradeQuote } from "@/lib/api/trade";
 import { reportError } from "@/lib/observability/report";
+import { loadCopyEvidence, verifyCopyPayload } from "@/lib/stellar/copy-trade-verify";
+import { fetchVerifiedTrace } from "@/lib/stellar/verified-trace";
+import { stellarKeys } from "@/lib/stellar/hooks/keys";
 import { CONTRACTS } from "@/lib/stellar/config";
 import { checkTransaction } from "@/lib/stellar/tx-lifecycle";
 import { describeError } from "@/lib/stellar/errors";
@@ -102,7 +106,8 @@ export function useCopyTradeReconciler() {
 
 export function useCopyTrade() {
   const wallet = useWallet(); const store = useUserScopeStore(); const buy = useBuy();
-  const run = async (input: BuyParams & { traceId: string; backendMarketId: string; prepared?: PreparedBuy }) =>
+  const queryClient = useQueryClient();
+  const run = async (input: BuyParams & { traceId: string; backendMarketId: string; onChainTraceId?: string | null; prepared?: PreparedBuy }) =>
     // Issue #124: one trace across initiation, recording and signing, and a
     // reference the user can quote when any of them fails.
     withOperation("copy-trade", async (opCtx) => {
@@ -125,6 +130,24 @@ export function useCopyTrade() {
         if (readOutbox(trader).filter((entry) => !isTerminal(entry) && !entry.dismissed).length >= MAX_OUTBOX_ENTRIES) {
           throw new Error("Finish or dismiss a pending copy trade before starting another.");
         }
+        if (!input.onChainTraceId) throw new Error("COPY_TRACE_UNVERIFIED");
+        const quote = await getCopyTradeQuote(input.traceId, input.collateralIn.toString(), {
+          expectScope: scope, signal: ticket?.signal,
+        });
+        const evidence = await loadCopyEvidence(input.onChainTraceId, quote, ticket?.signal, (id) =>
+          queryClient.fetchQuery({
+            queryKey: stellarKeys.trace(String(id)),
+            queryFn: ({ signal }) => fetchVerifiedTrace(id, signal),
+            staleTime: 5 * 60_000,
+          }),
+        );
+        ticket?.assertCurrent();
+        if (!evidence.contentEdge) throw new Error("COPY_TRACE_UNVERIFIED");
+        if (quote.traceId !== input.traceId || quote.marketId !== input.backendMarketId ||
+            quote.onChainMarketId !== String(input.marketId) || quote.outcome !== input.outcome ||
+            quote.collateralInRaw !== input.collateralIn.toString()) {
+          throw new Error("COPY_QUOTE_MISMATCH");
+        }
         const idempotencyKey = crypto.randomUUID();
         const intent = await initiateCopyTrade(
           { traceId: input.traceId, marketId: input.backendMarketId, amountRaw: input.collateralIn.toString() },
@@ -145,11 +168,12 @@ export function useCopyTrade() {
         if (!durable) {
           throw new Error("Storage unavailable: could not record this trade. Clear browser data or try again.");
         }
-        // Never sign a changed backend payload without another explicit review.
-        if (payload.userWallet !== trader || payload.contractId !== CONTRACTS.marketCore ||
-            payload.onChainMarketId !== String(input.marketId) || payload.outcome !== input.outcome || payload.collateralInRaw !== input.collateralIn.toString()) {
-          updateOutbox(trader, entry.copyTradeId, { state: "abandoned", lastError: "The server's copy-trade payload changed. Review the trade again." });
-          throw new Error("The server's copy-trade payload does not match your reviewed trade.");
+        const verdict = verifyCopyPayload({
+          payload, local: { trader, collateralIn: input.collateralIn }, evidence, marketCoreId: CONTRACTS.marketCore,
+        });
+        if (!verdict.ok) {
+          updateOutbox(trader, entry.copyTradeId, { state: "abandoned", lastError: verdict.code });
+          throw new Error(verdict.code);
         }
         try {
           ticket?.assertCurrent();

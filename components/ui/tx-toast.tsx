@@ -10,6 +10,18 @@ import { unlockDailyPass } from "@/lib/api/traces";
 import { reportError } from "@/lib/observability/report";
 import { parseRouteTxHash, routes } from "@/lib/routes";
 
+const transactionLabels: Record<TrackedTx["kind"], string> = {
+  buy: "Buy",
+  sell: "Sell",
+  redeem: "Redeem",
+  "usdc-transfer": "USDC transfer",
+  "lp-claim-fees": "Claim LP fees",
+  "lp-transfer": "Transfer LP role",
+  "pool-claim": "Claim pool remainder",
+  "resolver-expire": "Expire market",
+  "resolver-fallback": "Open fallback",
+};
+
 export function TxToastContainer() {
   const { list, dismiss } = useTxTracker();
   const { address } = useWalletAddress();
@@ -109,7 +121,7 @@ export function TxToastContainer() {
             >
               <div className="flex justify-between items-start">
                 <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-[11px]">
-                  <span>{tx.kind.replace("-", " ")}</span>
+                  <span>{transactionLabels[tx.kind]}</span>
                   {tx.marketId && <span className="text-on-surface-variant font-normal">#{tx.marketId}</span>}
                   {tx.outcome && <span>({tx.outcome})</span>}
                 </div>

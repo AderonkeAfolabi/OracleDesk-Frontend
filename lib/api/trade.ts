@@ -1,6 +1,7 @@
 import { apiClient, apiPath, type ApiRequestOptions } from "./client";
 import { assertValid, parseTxHash, parseUuid } from "@/lib/validation/ids";
-import { CopyTradeInitSchema } from "./schemas";
+import type { z } from "zod";
+import { CopyTradeInitSchema, CopyTradeQuoteSchema } from "./schemas";
 
 /** What the wallet must sign to copy a trace: market_core.buy. */
 export interface CopyTradePayload {
@@ -9,6 +10,7 @@ export interface CopyTradePayload {
   outcome: "Yes" | "No";
   collateralInRaw: string;
   userWallet: string;
+  userWalletMuxed?: string | null;
   traceReference: string | null;
 }
 
@@ -29,6 +31,15 @@ export interface CopyTradeRecord {
   amountRaw: string | null;
   status: "PENDING" | "EXECUTED" | "FAILED";
   txHash?: string | null;
+}
+
+export type CopyTradeQuote = z.infer<typeof CopyTradeQuoteSchema>;
+
+export async function getCopyTradeQuote(traceId: string, amountRaw: string, options?: ApiRequestOptions) {
+  const { data } = await apiClient.get<CopyTradeQuote>(
+    "/trade/copy/quote", { traceId, amountRaw }, { ...options, schema: CopyTradeQuoteSchema },
+  );
+  return data;
 }
 
 export async function initiateCopyTrade(params: InitiateCopyTradeParams, options?: ApiRequestOptions) {

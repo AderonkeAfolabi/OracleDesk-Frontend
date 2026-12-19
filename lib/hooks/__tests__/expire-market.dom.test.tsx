@@ -110,6 +110,7 @@ describe("ResolutionDeadlineCard & expire_market", () => {
     await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith({
       marketId: "7",
       expectedEffect: { kind: "void" },
+      review: expect.any(Function),
     }));
     expect(await screen.findByRole("button", { name: /Redeem now/i })).toBeTruthy();
   });
