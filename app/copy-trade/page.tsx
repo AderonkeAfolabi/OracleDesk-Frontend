@@ -324,10 +324,6 @@ function CopyTradeContent() {
       setStatusMessage(t("trade.copy.switchNetwork", { network: NETWORK_LABEL }));
       return;
     }
-    if (trace && (!trace.onChainTraceId || !side)) {
-      setStatusMessage(t("copy.verify.COPY_TRACE_UNVERIFIED"));
-      return;
-    }
     if (!trace || !side) {
       setStatusMessage(
         !trace ? t("trade.copy.noTrace") : t("trade.copy.noEdge"),

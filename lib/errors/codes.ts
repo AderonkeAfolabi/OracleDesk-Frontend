@@ -75,13 +75,14 @@ export const API_ERROR_CODES = [
   "UNAUTHORIZED",
   "UNSUPPORTED_ADMIN_KIND",
   "VALIDATION_ERROR",
-  "TRACE_LOCKED",`n  "TRACE_NOT_TRUSTED",
+  "TRACE_LOCKED",
+  "TRACE_NOT_TRUSTED",
   "BACKEND_UNREACHABLE",
   "HTTP_UNKNOWN",
 ] as const;
 
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
-export type ErrorCode = KindCode | ContractCode | ApiCode;
+export type ErrorCode = KindCode | ContractCode | ApiCode | "sell.SellProceedsDropped";
 
 export const CONTRACT_TABLES: Record<ContractName, Record<number, { message: string }>> = {
   marketCore: MarketCoreErrors,
