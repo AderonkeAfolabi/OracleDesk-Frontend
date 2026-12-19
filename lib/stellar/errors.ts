@@ -19,13 +19,37 @@ const TABLES: Record<ContractName, Record<number, { message: string }>> = {
   reasoningRegistry: ReasoningRegistryErrors,
 };
 
-export interface ErrorContext {
-  /** Contract the call targeted; used when diagnostic events cannot attribute the error. */
-  contract?: ContractName;
-  simulation?: { error?: string; events?: readonly unknown[] };
-  errorResult?: unknown;
-  deployedSpecFingerprint?: string;
-}
+/** Plain-language messages for contract error names, from the user's point of view. */
+const FRIENDLY: Record<string, string> = {
+  // market-core
+  Paused: "Trading is paused right now. Try again later.",
+  InvalidAmount: "Enter an amount greater than zero.",
+  MarketNotFound: "This market doesn't exist on-chain.",
+  MarketNotOpen: "This market is no longer open for trading.",
+  MarketClosed: "This market has closed. Trading has stopped.",
+  NotClosedYet: "This market hasn't closed yet.",
+  NotFinal: "This market hasn't been resolved yet.",
+  SlippageExceeded: "The price moved before your trade went through. Try again or allow more slippage.",
+  InsufficientShares: "You don't have enough shares for this sale.",
+  InsufficientLiquidity: "There isn't enough liquidity in this market for that amount.",
+  MarketClosing: "This market closes too soon for a transaction to be signed and submitted.",
+  MarketTooLarge: "This trade would take the market past its size limit.",
+  NothingToRedeem: "You have nothing to redeem in this market.",
+  AlreadyClaimed: "This has already been claimed.",
+  Overflow: "That amount is too large.",
+  // treasury
+  TradeCapExceeded: "This trade is above the treasury's per-trade limit.",
+  MarketCapExceeded: "The treasury has reached its limit for this market.",
+  DailyCapExceeded: "The treasury has reached its daily limit.",
+  InsufficientBalance: "The treasury doesn't have enough funds for this.",
+  // resolver
+  MarketNotConfigured: "This market's resolution rule hasn't been revealed yet.",
+  SpecHashMismatch: "That resolution rule doesn't match what this market committed to.",
+  DisputeWindowOpen: "The dispute window is still open.",
+  // reasoning-registry
+  TraceNotFound: "This reasoning trace isn't on-chain.",
+  Unauthorized: "Your wallet isn't allowed to do this.",
+};
 
 export interface DescribedError {
   kind: DescribedErrorKind;
@@ -35,13 +59,7 @@ export interface DescribedError {
   action?: "enable-usdc";
   /** Contract error name, e.g. "SlippageExceeded", or tx result code when known. */
   code?: string;
-  /** Contract the error was attributed to, when known. */
-  contract?: ErrorContract;
-}
-
-export interface TxDescribedError extends DescribedError {
-  submission?: "try-again-later" | "duplicate" | "rejected-by-network" | "failed-on-chain" | "not-found-after-timeout";
-  resultCode?: string; // e.g. "txBadSeq", "txInsufficientFee", "txFailed"
+  contractErrorNumber?: number;
 }
 
 function textOf(err: unknown): string {
