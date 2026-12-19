@@ -39,6 +39,7 @@ const ICONS: Record<Exclude<QueryErrorKind, "cancelled">, IconName> = {
 /** Offline, rate limits and 404s are expected conditions, not bugs. */
 const REPORTED = new Set<QueryErrorKind>(["server", "invalid-response", "unknown"]);
 const reported = new WeakSet<object>();
+const monotonicNow = () => performance.now();
 const BUTTON = "mt-4 px-4 py-2 bg-primary text-white rounded-lg font-label-caps text-label-caps disabled:opacity-60";
 
 function subscribeOnline(listener: () => void) {
@@ -56,7 +57,7 @@ export function QueryState({ query, isEmpty, emptyKind = "none", emptyLabel, onC
   const { error, refetch, isLoading } = query;
   // Classified once per error, so a re-render never restarts the countdown.
   const state = useMemo(
-    () => classifyQueryError(error, { online, listRoute, now: () => performance.now() }),
+    () => classifyQueryError(error, { online, listRoute, now: monotonicNow }),
     [error, online, listRoute],
   );
 
