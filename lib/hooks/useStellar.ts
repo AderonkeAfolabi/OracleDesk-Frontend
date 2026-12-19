@@ -1,8 +1,11 @@
 "use client";
 
+import { useIntegrityMonitor } from "@/lib/stellar/integrity-monitor";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNetworkMutation as useMutation } from "@/lib/query/useNetworkMutation";
+import { knownAddresses } from "@/lib/stellar/address-book";
+import { classify, type Finding } from "@/lib/stellar/address-policy";
 import { isWalletCreator, settlementOf, validateLpRecipient } from "@/lib/stellar/lp";
 import { marketCoreSupports } from "@/lib/stellar/capabilities";
 import type { ViewedAddress } from "@/lib/stellar/identity";
@@ -22,7 +25,7 @@ import {
   type ExpiryEffect,
 } from "@/lib/stellar/resolution-deadline";
 import { describeError, UserFacingError, type ContractName } from "@/lib/stellar/errors";
-import { priceYesBps } from "@/lib/stellar/generated/fpmm";
+import { priceYesBps, settleValue } from "@/lib/stellar/generated/fpmm";
 import type { Market as OnChainMarket, Position } from "@/lib/stellar/generated/market-core";
 import { fetchAndVerifyTrace, type TraceCheck } from "@/lib/stellar/trace";
 import { planSell } from "@/lib/stellar/trade-plan";
@@ -46,7 +49,7 @@ import { Stamped, reconcileRead } from "@/lib/stellar/optimistic";
 import type { Preflight, PreflightFailure, PreflightInput } from "@/lib/stellar/preflight";
 import { preflightBuy, preflightRedeem } from "@/lib/stellar/preflight";
 import { assertIntentMatches, describeAssembled, type ReviewModel } from "@/lib/stellar/tx-decode";
-import { decodeStateChanges, assertEffectsMatchIntent, type Effect } from "@/lib/stellar/state-changes";
+import { decodeStateChanges, assertEffectsMatchIntent, effectsMismatch, resolveSimulatedEffect, type Effect } from "@/lib/stellar/state-changes";
 import { assertSigningDeadline, deadlineFor, timeoutForTiming, type TransactionDeadline } from "@/lib/stellar/deadline";
 import { loadSettings, type TimingMode } from "@/lib/settings/settings";
 import { fetchLatestLedger } from "@/lib/stellar/ledger-clock";
@@ -84,7 +87,7 @@ import {
   type AccountAuth,
   type MultisigSession,
 } from "@/lib/stellar/multisig";
-import { tradeInvalidationKeys } from "@/lib/stellar/tx-tracker-core";
+import { tradeInvalidationKeys, type TrackedKind } from "@/lib/stellar/tx-tracker-core";
 import { useTxTracker } from "@/lib/stellar/tx-tracker";
 import { useUpdatePending } from "@/lib/pwa/update-context";
 import { useWalletAddress, useWalletNetwork, useWalletSigner } from "@/lib/stellar/WalletProvider";
@@ -94,7 +97,8 @@ export { stellarKeys } from "@/lib/stellar/hooks/keys";
 import { stellarKeys } from "@/lib/stellar/hooks/keys";
 import { measured, simRecord } from "@/lib/stellar/hooks/telemetry";
 import { addBreadcrumb, reportError } from "@/lib/observability/report";
-import { bucketDuration, track } from "@/lib/observability/analytics";
+import type { AnalyticsEvents, Outcome } from "@/lib/observability/analytics-events";
+import { bucketDuration, bucketUsdc, coerceSlippage, track } from "@/lib/observability/analytics";
 
 const toId = (id: bigint | string | number) => BigInt(id);
 
@@ -436,8 +440,8 @@ export function useUsdcIssuerVerification() {
     queryKey: ["stellar", "usdc-issuer-verification", CONTRACTS.usdc, NETWORK_PASSPHRASE],
     queryFn: async () => {
       const asset = await usdcClassicAsset();
-      if (asset.isNative()) return null;
-      return verifyAssetIssuer(asset.getCode(), asset.getIssuer());
+      const issuer = asset.getIssuer();
+      return issuer ? verifyAssetIssuer(asset.getCode(), issuer) : null;
     },
     staleTime: 60 * 60 * 1000,
   });
@@ -462,8 +466,9 @@ export function useEnableUsdc() {
     mutationFn: async () => {
       const wallet = signer("usdc");
       const asset = await usdcClassicAsset();
-      if (!asset.isNative() && isMainnetPassphrase()) {
-        const verification = await verifyAssetIssuer(asset.getCode(), asset.getIssuer());
+      const issuer = asset.getIssuer();
+      if (issuer && isMainnetPassphrase()) {
+        const verification = await verifyAssetIssuer(asset.getCode(), issuer);
         if (verification.status !== "verified") {
           throw new UserFacingError({
             kind: "unknown",
@@ -742,12 +747,13 @@ export function useWriteGuard(target?: ContractKey | "usdc"): (explicitTarget?: 
       isWrongNetwork,
       rpcNetworkStatus: rpcNetwork?.status,
       walletNetworkState: walletNetwork?.state,
-      walletNetworkConfirmed: walletNetwork?.confirmedByUser,
+      walletNetworkConfirmed: walletNetwork?.state === "unknown" ? walletNetwork.confirmedByUser : undefined,
       isWatching,
       watchedAddress: viewed,
       accountFunded: account ? account.funded : undefined,
       updatePending,
-      integrity,
+      integrity: integrity.results,
+      monitorStatus: integrity.status,
       collateral: { status: collateralStatus },
       target,
     });
@@ -820,7 +826,9 @@ export interface BuyParams {
 
 export interface PreparedWrite {
   tx: AssembledTransaction<unknown>;
-  kind: "buy" | "sell" | "redeem" | "usdc-transfer" | "extend-ttl" | "restore";
+  kind: TrackedKind | "extend-ttl" | "restore";
+  expectedSource?: string;
+  effect?: ExpiryEffect;
   contract: ContractName | "usdc" | "none";
   derived: Record<string, { value: bigint; from: string }>;
   intent: Record<string, string>;
@@ -1040,6 +1048,13 @@ export async function prepareRedeem(
     opts?.sourceAccount && opts.sourceAccount !== signer.publicKey
       ? { publicKey: source, signTransaction: signer.signTransaction }
       : signer;
+  const [{ market }, position] = await Promise.all([
+    fetchOnChainMarket(id),
+    marketCore().get_position({ market_id: id, holder: source }).then((tx) => simulated(tx)),
+  ]);
+  const settlement = settlementOf(market.status);
+  if (!settlement) throw effectsMismatch("The market has no final settlement.");
+  const expectedPayout = settleValue(settlement, position.yes, position.no);
   const timeout = opts?.timeoutInSeconds;
   const tx = await marketCore(buildSigner, timeout !== undefined ? { timeoutInSeconds: timeout } : undefined).redeem(
     { holder: source, market_id: id },
@@ -1050,7 +1065,7 @@ export async function prepareRedeem(
     tx,
     kind: "redeem",
     contract: "marketCore",
-    derived: {},
+    derived: { expected_payout: { value: expectedPayout, from: "on-chain settlement and position" } },
     intent: { holder: source, market_id: id.toString() },
     builtAt: Date.now(),
   };
@@ -1109,16 +1124,30 @@ export async function submitPrepared<T>(
   return submit(prepared.tx, contract) as Promise<{ value: T; txHash: string | null; ledger: number | null }>;
 }
 
-function checkSimulatedEffects(prep: PreparedWrite, model: ReviewModel): Effect[] | undefined {
-  const sim = prep.tx.simulation as { stateChanges?: any[] } | undefined;
-  const changes = sim?.stateChanges;
-  if (changes && Array.isArray(changes) && changes.length > 0) {
-    const decoded = decodeStateChanges(changes, {});
-    prep.effects = decoded;
-    assertEffectsMatchIntent(prep.kind, prep.intent, decoded, model.source);
-    return decoded;
+export async function checkSimulatedEffects(prep: PreparedWrite, model: ReviewModel): Promise<Effect[] | undefined> {
+  const simulation = prep.tx.simulation;
+  const changes = simulation && "stateChanges" in simulation ? simulation.stateChanges : undefined;
+  if (!changes?.length) {
+    if (prep.kind !== "extend-ttl" && prep.kind !== "restore") {
+      throw effectsMismatch("The simulation returned no state changes, so its effects cannot be verified.");
+    }
+    return undefined;
   }
-  return undefined;
+
+  const usdc = changes.some(({ key }) => key.switch().name === "trustline")
+    ? await usdcClassicAsset()
+    : undefined;
+  const decoded = decodeStateChanges(changes, { usdc });
+  const expectedPayout = prep.derived.expected_payout?.value;
+  assertEffectsMatchIntent(prep.kind, prep.intent, decoded, model.source, {
+    expectedPayout: typeof expectedPayout === "bigint" ? expectedPayout : undefined,
+    simulatedPayout: prep.derived.payout?.value,
+  });
+  if (prep.kind === "resolver-expire" || prep.kind === "resolver-fallback") {
+    prep.effect = resolveSimulatedEffect(prep.kind, decoded, BigInt(prep.intent.market_id));
+  }
+  prep.effects = decoded;
+  return decoded;
 }
 
 export async function reviewPreparedWrite(
@@ -1129,51 +1158,67 @@ export async function reviewPreparedWrite(
   forceInitialReview = false,
 ): Promise<{ prepared: PreparedWrite; model?: ReviewModel }> {
   let current = initial;
-  const initialModel = describeAssembled(current.tx, current.contract === "usdc" ? "sac" : marketCore().spec, current.derived);
-  assertPreparedInvocation(current, initialModel);
-  assertIntentMatches(initialModel, current.intent);
-  const initialEffects = checkSimulatedEffects(current, initialModel);
-
-  if (!review) return { prepared: initial, model: initialModel };
-
   let previousModel = changedFrom;
   let forceReview = forceInitialReview || changedFrom !== undefined;
   while (true) {
-    const model = describeAssembled(current.tx, current.contract === "usdc" ? "sac" : marketCore().spec, current.derived);
+    const spec = current.contract === "usdc" ? "sac"
+      : current.contract === "resolver" ? resolver().spec
+      : current.contract === "none" ? "none"
+      : marketCore().spec;
+    const model = describeAssembled(current.tx, spec, current.derived);
     assertPreparedInvocation(current, model);
-    assertIntentMatches(model, current.intent);
-    const effects = checkSimulatedEffects(current, model);
+    assertIntentMatches(model, current.intent, current.expectedSource);
+    const effects = await checkSimulatedEffects(current, model);
+    if (!review) return { prepared: current, model };
     if (!(await review(current, model, previousModel, forceReview, effects))) {
       throw new UserFacingError({ kind: "rejected", message: "You cancelled the transaction review." });
     }
     if (Date.now() - current.builtAt <= 20_000) return { prepared: current, model };
 
-    const beforeRefresh = model;
-    const refreshed = await rebuild();
-    const freshModel = describeAssembled(
-      refreshed.tx,
-      refreshed.contract === "usdc" ? "sac" : marketCore().spec,
-      refreshed.derived,
-    );
-    assertPreparedInvocation(refreshed, freshModel);
-    assertIntentMatches(freshModel, refreshed.intent);
-    checkSimulatedEffects(refreshed, freshModel);
-    current = refreshed;
-    previousModel = beforeRefresh;
+    current = await rebuild();
+    previousModel = model;
     forceReview = true;
   }
 }
 
+const PREPARED_INVOCATIONS = {
+  buy: ["marketCore", "buy"],
+  sell: ["marketCore", "sell"],
+  redeem: ["marketCore", "redeem"],
+  "usdc-transfer": ["usdc", "transfer"],
+  "lp-claim-fees": ["marketCore", "claim_lp_fees"],
+  "lp-transfer": ["marketCore", "transfer_lp"],
+  "pool-claim": ["marketCore", "claim_pool_remainder"],
+  "resolver-expire": ["resolver", "expire_market"],
+  "resolver-fallback": ["resolver", "open_fallback"],
+  "extend-ttl": ["none", "extendFootprintTtl"],
+  restore: ["none", "restoreFootprint"],
+} as const satisfies Record<PreparedWrite["kind"], readonly [PreparedWrite["contract"], string]>;
+
 function assertPreparedInvocation(prepared: PreparedWrite, model: ReviewModel): void {
-  const expectedContract = prepared.contract === "usdc" ? CONTRACTS.usdc : CONTRACTS[prepared.contract];
-  const expectedFunction = {
-    buy: "buy",
-    sell: "sell",
-    redeem: "redeem",
-    "usdc-transfer": "transfer",
-  }[prepared.kind];
-  if (model.contractId !== expectedContract || model.fn !== expectedFunction) {
+  const [contract, fn] = PREPARED_INVOCATIONS[prepared.kind];
+  const expectedContract = contract === "none" ? contract : CONTRACTS[contract];
+  if (prepared.contract !== contract || model.contractId !== expectedContract || model.fn !== fn) {
     throw new Error("The assembled transaction does not match the requested contract action.");
+  }
+  const lp = prepared.kind === "pool-claim" || prepared.kind.startsWith("lp-");
+  if (!lp && contract !== "resolver") return;
+  const op = prepared.tx.built?.operations[0];
+  if (op?.type !== "invokeHostFunction") throw effectsMismatch("Expected a contract invocation.");
+  if (op.source && op.source !== model.source) throw effectsMismatch("Unexpected operation source.");
+  const auth = op.auth ?? [];
+  if (!lp) {
+    if (auth.length) throw effectsMismatch("Permissionless resolver actions must not request authorization.");
+    return;
+  }
+  const [entry] = auth;
+  if (auth.length !== 1 || entry.credentials().switch().name !== "sorobanCredentialsSourceAccount") {
+    throw effectsMismatch("Expected authorization from the LP account only.");
+  }
+  const root = entry.rootInvocation();
+  if (root.subInvocations().length || root.function().switch().name !== "sorobanAuthorizedFunctionTypeContractFn" ||
+      !root.function().contractFn().toXDR().equals(op.func.invokeContract().toXDR())) {
+    throw effectsMismatch("LP authorization must cover only the reviewed action.");
   }
 }
 
@@ -1398,6 +1443,7 @@ export function useSell() {
         if (latest) assertSigningDeadline(prepared.deadline, latest.closeTime);
       }
       const { value, txHash, ledger } = await send(prepared.tx);
+      if (typeof value !== "bigint") throw new Error("Invalid confirmed shares sold");
       return { sharesSold: value, collateralOut: plan.collateralOut, maxSharesIn: plan.maxSharesIn, txHash, ledger, holder: signer.publicKey };
       });
     },
@@ -1519,19 +1565,60 @@ export function useLpFees(marketId: bigint | string | null | undefined) {
   });
 }
 
+export async function prepareClaimLpFees(signer: Signer, marketId: bigint): Promise<PreparedWrite> {
+  const tx = await (marketCore(signer) as unknown as LpFeeCalls).claim_lp_fees({ market_id: marketId });
+  return {
+    tx, kind: "lp-claim-fees", contract: "marketCore", expectedSource: signer.publicKey,
+    intent: { market_id: String(marketId) }, builtAt: Date.now(),
+    derived: { payout: { value: simulated(tx), from: "simulated LP fees" } },
+  };
+}
+
+export async function prepareTransferLp(signer: Signer, marketId: bigint, newCreator: string): Promise<PreparedWrite> {
+  const tx = await (marketCore(signer) as unknown as LpFeeCalls).transfer_lp({ market_id: marketId, new_creator: newCreator });
+  simulated(tx);
+  return {
+    tx, kind: "lp-transfer", contract: "marketCore", expectedSource: signer.publicKey,
+    intent: { market_id: String(marketId), new_creator: newCreator }, builtAt: Date.now(), derived: {},
+  };
+}
+
+export async function prepareClaimPoolRemainder(signer: Signer, marketId: bigint): Promise<PreparedWrite> {
+  const tx = await marketCore(signer).claim_pool_remainder({ market_id: marketId });
+  return {
+    tx, kind: "pool-claim", contract: "marketCore", expectedSource: signer.publicKey,
+    intent: { market_id: String(marketId) }, builtAt: Date.now(),
+    derived: { payout: { value: simulated(tx), from: "simulated pool remainder" } },
+  };
+}
+
+function trackReviewedWrite(tracker: ReturnType<typeof useTxTracker>, prepared: PreparedWrite) {
+  return (hash: string) => {
+    const { kind } = prepared;
+    if (kind === "extend-ttl" || kind === "restore" || !prepared.expectedSource) return;
+    tracker.track({
+      hash, kind, holder: prepared.expectedSource, marketId: prepared.intent.market_id,
+      amounts: prepared.derived.payout ? { payout: String(prepared.derived.payout.value) } : {},
+      networkPassphrase: NETWORK_PASSPHRASE,
+    });
+  };
+}
+
 export function useClaimLpFees() {
   const guard = useWriteGuard("marketCore");
   const invalidate = useInvalidateAfterTrade();
+  const tracker = useTxTracker();
   const runner = useTxRunner("marketCore");
   const mutation = useMutation({
-    mutationFn: async ({ marketId }: { marketId: bigint | string }) => {
+    mutationFn: async ({ marketId, review }: { marketId: bigint | string; review?: PreparedWriteReview }) => {
       const signer = guard("marketCore");
       return runQueuedWrite(signer, `Claim LP fees #${marketId}`, dedupeValue("claim-lp-fees", marketId), guard, async () => {
         if (!marketCoreSupports("claim_lp_fees")) {
           throw new UserFacingError({ kind: "contract", message: "LP fee claims aren't available on this deployment yet." });
         }
-        const tx = await (marketCore(signer) as unknown as LpFeeCalls).claim_lp_fees({ market_id: toId(marketId) });
-        const { value, txHash } = await runner.start(tx, confirmedAmount);
+        const build = () => prepareClaimLpFees(signer, toId(marketId));
+        const { prepared } = await reviewPreparedWrite(await build(), review, build, undefined, true);
+        const { value, txHash } = await runner.start(prepared.tx, confirmedAmount, trackReviewedWrite(tracker, prepared));
         return { amount: value, txHash, holder: signer.publicKey };
       });
     },
@@ -1543,9 +1630,15 @@ export function useClaimLpFees() {
 export function useTransferLp() {
   const guard = useWriteGuard("marketCore");
   const invalidate = useInvalidateAfterTrade();
+  const tracker = useTxTracker();
   const runner = useTxRunner("marketCore");
   const mutation = useMutation({
-    mutationFn: async ({ marketId, newCreator }: { marketId: bigint | string; newCreator: string }) => {
+    mutationFn: async ({ marketId, newCreator, review, confirmLookalike }: {
+      marketId: bigint | string;
+      newCreator: string;
+      review?: PreparedWriteReview;
+      confirmLookalike?: (findings: Extract<Finding, { kind: "lookalike" }>[]) => boolean | Promise<boolean>;
+    }) => {
       const signer = guard("marketCore");
       return runQueuedWrite(signer, `Transfer LP #${marketId}`, dedupeValue("transfer-lp", marketId, newCreator), guard, async () => {
         if (!marketCoreSupports("transfer_lp")) {
@@ -1556,8 +1649,15 @@ export function useTransferLp() {
         if (market.lp_claimed) throw new UserFacingError({ kind: "contract", code: "AlreadyClaimed", message: "The pool is already claimed, so the LP role can't move." });
         const problem = validateLpRecipient(newCreator, signer.publicKey);
         if (problem) throw new UserFacingError({ kind: "contract", message: problem });
-        const tx = await (marketCore(signer) as unknown as LpFeeCalls).transfer_lp({ market_id: toId(marketId), new_creator: newCreator.trim() });
-        await runner.start(tx, () => true);
+        const recipient = newCreator.trim();
+        const lookalikes = classify(recipient, knownAddresses(signer.publicKey), { expect: "account" })
+          .filter((finding) => finding.kind === "lookalike");
+        if (lookalikes.length && !(await confirmLookalike?.(lookalikes))) {
+          throw new UserFacingError({ kind: "rejected", code: "RecipientLookalike", message: "Confirm the look-alike LP address before transferring the role." });
+        }
+        const build = () => prepareTransferLp(signer, toId(marketId), recipient);
+        const { prepared } = await reviewPreparedWrite(await build(), review, build, undefined, true);
+        await runner.start(prepared.tx, () => true, trackReviewedWrite(tracker, prepared));
         return { holder: signer.publicKey, newCreator: newCreator.trim() };
       });
     },
@@ -1569,17 +1669,19 @@ export function useTransferLp() {
 export function useClaimPoolRemainder() {
   const guard = useWriteGuard("marketCore");
   const invalidate = useInvalidateAfterTrade();
+  const tracker = useTxTracker();
   const runner = useTxRunner("marketCore");
   const mutation = useMutation({
-    mutationFn: async ({ marketId }: { marketId: bigint | string }) => {
+    mutationFn: async ({ marketId, review }: { marketId: bigint | string; review?: PreparedWriteReview }) => {
       const signer = guard("marketCore");
       return runQueuedWrite(signer, `Claim pool #${marketId}`, dedupeValue("claim-pool", marketId), guard, async () => {
         const { market } = await fetchOnChainMarketBySimulation(marketId);
         if (!isWalletCreator(market, signer.publicKey)) throw new UserFacingError({ kind: "contract", message: "Only this market's creator can claim its pool." });
         if (market.lp_claimed) throw new UserFacingError({ kind: "contract", code: "AlreadyClaimed", message: "This pool has already been claimed." });
         if (settlementOf(market.status) === null) throw new UserFacingError({ kind: "contract", code: "NotFinal", message: "Available after the market resolves or is voided." });
-        const tx = await marketCore(signer).claim_pool_remainder({ market_id: toId(marketId) });
-        const { value, txHash } = await runner.start(tx, confirmedAmount);
+        const build = () => prepareClaimPoolRemainder(signer, toId(marketId));
+        const { prepared } = await reviewPreparedWrite(await build(), review, build, undefined, true);
+        const { value, txHash } = await runner.start(prepared.tx, confirmedAmount, trackReviewedWrite(tracker, prepared));
         return { payout: value, txHash, holder: signer.publicKey };
       });
     },
@@ -1606,9 +1708,9 @@ export function useExpiryPreview(
   const { address } = useWallet();
   const ledger = useLedgerNow();
   const id = marketId !== null && marketId !== undefined ? String(marketId) : "";
-  const ledgerBucket = ledger.ledger !== null ? Math.floor(ledger.ledger / 12) : 0;
+  const ledgerBucket = ledger.data === undefined ? 0n : ledger.data / 60n;
   return useQuery({
-    queryKey: ["stellar", "resolver", "expiryPreview", id, mode, ledgerBucket] as const,
+    queryKey: ["stellar", "resolver", "expiryPreview", id, mode, String(ledgerBucket)] as const,
     enabled: Boolean(id) && Boolean(address) && enabled && supportsExpiryAndFallback(),
     queryFn: () =>
       mode === "expire"
@@ -1624,17 +1726,38 @@ function effectsEqual(a: ExpiryEffect, b: ExpiryEffect): boolean {
   return true;
 }
 
+export async function prepareExpireMarket(signer: Signer, marketId: bigint): Promise<PreparedWrite> {
+  const tx = await resolver(signer).expire_market({ market_id: marketId });
+  simulated(tx, "resolver");
+  return {
+    tx, kind: "resolver-expire", contract: "resolver", expectedSource: signer.publicKey,
+    intent: { market_id: String(marketId) }, builtAt: Date.now(), derived: {},
+  };
+}
+
+export async function prepareOpenFallback(signer: Signer, marketId: bigint): Promise<PreparedWrite> {
+  const tx = await resolver(signer).open_fallback({ market_id: marketId });
+  simulated(tx, "resolver");
+  return {
+    tx, kind: "resolver-fallback", contract: "resolver", expectedSource: signer.publicKey,
+    intent: { market_id: String(marketId) }, builtAt: Date.now(), derived: {},
+  };
+}
+
 export function useExpireMarket() {
   const guard = useWriteGuard("resolver");
   const queryClient = useQueryClient();
+  const tracker = useTxTracker();
   const runner = useTxRunner("resolver");
   const mutation = useMutation({
     mutationFn: async ({
       marketId,
       expectedEffect,
+      review,
     }: {
       marketId: bigint | string;
       expectedEffect: ExpiryEffect;
+      review?: PreparedWriteReview;
     }) => {
       const signer = guard("resolver");
       const id = toId(marketId);
@@ -1644,19 +1767,16 @@ export function useExpireMarket() {
         dedupeValue("expire", marketId),
         guard,
         async () => {
-          const fresh = await previewExpire(id, signer.publicKey);
-          if (!fresh.ok) {
-            throw new UserFacingError({ kind: "contract", code: fresh.reason, message: fresh.detail });
-          }
-          if (!effectsEqual(fresh.effect, expectedEffect)) {
-            throw new UserFacingError({
-              kind: "contract",
-              message: "The simulated expiry outcome changed before signing. Please review and try again.",
-            });
-          }
-          const tx = await resolver(signer).expire_market({ market_id: id });
-          const { txHash } = await runner.start(tx, () => undefined);
-          return { txHash, effect: fresh.effect, holder: signer.publicKey };
+          const build = () => prepareExpireMarket(signer, id);
+          const confirm: PreparedWriteReview = (prepared, ...args) => {
+            if (!prepared.effect || !effectsEqual(prepared.effect, expectedEffect)) {
+              throw effectsMismatch("The simulated resolution changed. Review the updated preview and try again.");
+            }
+            return review ? review(prepared, ...args) : Promise.resolve(true);
+          };
+          const { prepared } = await reviewPreparedWrite(await build(), confirm, build, undefined, true);
+          const { txHash } = await runner.start(prepared.tx, () => undefined, trackReviewedWrite(tracker, prepared));
+          return { txHash, effect: prepared.effect!, holder: signer.publicKey };
         },
       );
     },
@@ -1674,14 +1794,17 @@ export function useExpireMarket() {
 export function useOpenFallback() {
   const guard = useWriteGuard("resolver");
   const queryClient = useQueryClient();
+  const tracker = useTxTracker();
   const runner = useTxRunner("resolver");
   const mutation = useMutation({
     mutationFn: async ({
       marketId,
       expectedEffect,
+      review,
     }: {
       marketId: bigint | string;
       expectedEffect: ExpiryEffect;
+      review?: PreparedWriteReview;
     }) => {
       const signer = guard("resolver");
       const id = toId(marketId);
@@ -1691,19 +1814,16 @@ export function useOpenFallback() {
         dedupeValue("open-fallback", marketId),
         guard,
         async () => {
-          const fresh = await previewOpenFallback(id, signer.publicKey);
-          if (!fresh.ok) {
-            throw new UserFacingError({ kind: "contract", code: fresh.reason, message: fresh.detail });
-          }
-          if (!effectsEqual(fresh.effect, expectedEffect)) {
-            throw new UserFacingError({
-              kind: "contract",
-              message: "The simulated fallback outcome changed before signing. Please review and try again.",
-            });
-          }
-          const tx = await resolver(signer).open_fallback({ market_id: id });
-          const { txHash } = await runner.start(tx, () => undefined);
-          return { txHash, effect: fresh.effect, holder: signer.publicKey };
+          const build = () => prepareOpenFallback(signer, id);
+          const confirm: PreparedWriteReview = (prepared, ...args) => {
+            if (!prepared.effect || !effectsEqual(prepared.effect, expectedEffect)) {
+              throw effectsMismatch("The simulated resolution changed. Review the updated preview and try again.");
+            }
+            return review ? review(prepared, ...args) : Promise.resolve(true);
+          };
+          const { prepared } = await reviewPreparedWrite(await build(), confirm, build, undefined, true);
+          const { txHash } = await runner.start(prepared.tx, () => undefined, trackReviewedWrite(tracker, prepared));
+          return { txHash, effect: prepared.effect!, holder: signer.publicKey };
         },
       );
     },

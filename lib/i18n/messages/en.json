@@ -1,4 +1,22 @@
-﻿{
+{
+  "copy": {
+    "verify": {
+      "COPY_CONTRACT_MISMATCH": "The copy trade names a different market contract.",
+      "COPY_MARKET_MISMATCH": "The copy trade market differs from the on-chain trace.",
+      "COPY_TRACE_REFERENCE_MISMATCH": "The copy trade points to different trace content.",
+      "COPY_OUTCOME_MISMATCH": "The copy trade outcome disagrees with the verified trace.",
+      "COPY_AMOUNT_MISMATCH": "The copy trade amount differs from the amount you entered.",
+      "COPY_WALLET_MISMATCH": "The copy trade names a different wallet.",
+      "COPY_QUOTE_MISMATCH": "The quote differs from the trade you reviewed.",
+      "COPY_TRACE_UNVERIFIED": "Copying requires a published, verified buy trace with a nonzero edge.",
+      "COPY_TRACE_ACTION": "Only verified buy traces can be copied.",
+      "NO_EDGE": "The quote shows no remaining edge.",
+      "IMPACT_TOO_HIGH": "Reduce the trade amount to lower price impact.",
+      "TRACE_LOCKED": "Unlock this trace to get a copy trade quote.",
+      "checking": "Verifying the on-chain trace…"
+    }
+  },
+
     "errors":  {
                    "kind":  {
                                 "stale-sequence":  "Another transaction from this account changed the sequence. Prepare it again with a fresh quote.",

@@ -1,7 +1,12 @@
 import type { rpc } from "@stellar/stellar-sdk";
 import { describeError, type ContractName } from "./errors";
 
-export type TrackedKind = "buy" | "sell" | "redeem" | "usdc-transfer";
+const TRACKED_KINDS = [
+  "buy", "sell", "redeem", "usdc-transfer", "lp-claim-fees", "lp-transfer",
+  "pool-claim", "resolver-expire", "resolver-fallback",
+] as const;
+
+export type TrackedKind = (typeof TRACKED_KINDS)[number];
 
 export interface TrackedTx {
   /** Lowercase 64-char hex transaction hash */
@@ -71,7 +76,7 @@ export function isValidRecord(item: unknown, currentNetworkPassphrase: string, n
   const o = item as Partial<TrackedTx>;
 
   if (typeof o.hash !== "string" || !/^[a-f0-9]{64}$/i.test(o.hash)) return false;
-  if (!["buy", "sell", "redeem", "usdc-transfer"].includes(o.kind as string)) return false;
+  if (!TRACKED_KINDS.some((kind) => kind === o.kind)) return false;
   if (typeof o.holder !== "string" || o.holder.length < 50) return false;
   if (!o.amounts || typeof o.amounts !== "object") return false;
   for (const val of Object.values(o.amounts)) {

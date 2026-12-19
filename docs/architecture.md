@@ -678,3 +678,11 @@ Not yet implemented: filters on the agent address and publish time, which need r
 Cross-origin x402 services must send:
 - `Access-Control-Allow-Origin`
 - `Access-Control-Expose-Headers: PAYMENT-RESPONSE, PAYMENT-REQUIRED`
+
+### Reviewed Stellar writes
+
+The prepared-write review covers buys, sells, redeems, USDC transfers, LP fee
+claims, LP role transfers, pool claims, market expiry and fallback opening.
+Expiry and fallback read the outcome from the reviewed simulation's market and
+resolver state changes. The pending transaction tracker persists each of these
+writes under the signing wallet.

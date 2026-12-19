@@ -53,7 +53,7 @@ vi.mock("@/lib/stellar/resolution-deadline", async (importOriginal) => {
 vi.mock("@/lib/hooks/useStellar", () => ({
   useResolutionDeadline: (...args: unknown[]) => ({ data: undefined, ...mockDeadlineHook(...args) }),
   useExpiryPreview: (...args: unknown[]) => ({ data: undefined, ...mockPreviewHook(...args) }),
-  usePosition: () => ({ data: { value: { yes: 10_000_000n, no: 2_000_000n } } }),
+  usePosition: () => ({ data: { yes: 10_000_000n, no: 2_000_000n } }),
   useExpireMarket: () => ({ mutateAsync: mockMutateAsync, isPending: false }),
   useOpenFallback: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useRedeem: () => ({ mutateAsync: vi.fn(), isPending: false }),
@@ -100,12 +100,13 @@ describe("ResolutionDeadlineCard & expire_market", () => {
     renderCard();
     const btn = await screen.findByRole("button", { name: /Expire market/i });
     fireEvent.click(btn);
-    expect(screen.getByText(/Void market/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Glossary definition for Void/i })).toBeTruthy();
     expect(screen.getByText(/0\.60 USDC/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Sign/i }));
     await waitFor(() => expect(mockMutateAsync).toHaveBeenCalledWith({
       marketId: "7",
       expectedEffect: { kind: "void" },
+      review: expect.any(Function),
     }));
     expect(await screen.findByRole("button", { name: /Redeem now/i })).toBeTruthy();
   });
